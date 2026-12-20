@@ -2,10 +2,116 @@
   "date": "2026-12-20",
   "issueNumber": 1,
   "model": "z-ai/glm-5.3:free",
-  "verifierModels": [
-    "prime-intellect/intellect-4:free",
-    "google/gemma-4-31b-it:free",
+  "modelsUsed": [
     "z-ai/glm-5.3:free"
   ],
-  "riddles": []
+  "verifierModels": [
+    "nvidia/nemotron-3.5-lightning:free"
+  ],
+  "riddles": [
+    {
+      "riddle": "Slide me out for folded shirts.\nSpell me from the back and I turn into\nwhat a good deed is owed.",
+      "category": "Wordplay",
+      "difficulty": "medium",
+      "hint": "Read the furniture word right to left, one letter at a time.",
+      "options": [
+        {
+          "id": "A",
+          "text": "The word \"drawer\""
+        },
+        {
+          "id": "B",
+          "text": "The word \"cabinet\""
+        },
+        {
+          "id": "C",
+          "text": "The word \"closet\""
+        },
+        {
+          "id": "D",
+          "text": "The word \"reward\""
+        }
+      ],
+      "correctOptionId": "A",
+      "explanation": "Only \"drawer\" is pulled open to reach folded shirts, and only its exact letter reversal (d-r-a-w-e-r backwards) yields r-e-w-a-r-d, a word meaning what a good deed is owed. \"Cabinet\" and \"closet\" are not pulled out as drawers, and \"reward\" reversed spells \"reward\" backwards as \"drawer\", not a deed's due."
+    },
+    {
+      "riddle": "Four crates hold 10, 20, 30, and 40 kg — one weight each.\nCrates A and B together balance C and D; B outweighs A; D outweighs C.\nD is not the heaviest.\nWhich crate holds 30 kg?",
+      "category": "Logic",
+      "difficulty": "hard",
+      "hint": "The balance forces each pair to total half of 100.",
+      "options": [
+        {
+          "id": "A",
+          "text": "Crate A"
+        },
+        {
+          "id": "B",
+          "text": "Crate B"
+        },
+        {
+          "id": "C",
+          "text": "Crate C"
+        },
+        {
+          "id": "D",
+          "text": "Crate D"
+        }
+      ],
+      "correctOptionId": "D",
+      "explanation": "A+B=C+D with total 100 forces A+B=50, so {A,B} is {10,40} or {20,30}; B>A fixes A=10,B=40 or A=20,B=30. In the second case D>C forces D=40, contradicting 'D is not the heaviest.' So A=10, B=40, C=20, D=30 — only Crate D holds 30 kg, and every other option fails at least one clue (B>A rules out A=40; D not heaviest rules out B=30; D>C rules out C=30)."
+    },
+    {
+      "riddle": "Two rows of teeth stand face to face.\nA slider walks between them, locking each pair.\nPull it back and the pairs let go, one by one.",
+      "category": "Everyday Objects",
+      "difficulty": "easy",
+      "hint": "Run a finger down the seam of your jacket.",
+      "options": [
+        {
+          "id": "A",
+          "text": "Velcro"
+        },
+        {
+          "id": "B",
+          "text": "Buckle"
+        },
+        {
+          "id": "C",
+          "text": "Zipper"
+        },
+        {
+          "id": "D",
+          "text": "Shoelace"
+        }
+      ],
+      "correctOptionId": "C",
+      "explanation": "Only the zipper has two facing rows of interlocking teeth opened and closed by a sliding tab. Velcro uses hooks and loops, a buckle has no toothed rows, and a shoelace ties with no teeth or slider at all."
+    },
+    {
+      "riddle": "With his second ball, Tom sent all ten pins crashing down at once.\nHis teammates cheered the strike, but the scorekeeper calmly marked a spare.\nNo pin had fallen beforehand, and no rule was broken.",
+      "category": "Lateral Thinking",
+      "difficulty": "medium",
+      "hint": "The same ten pins can fall to either ball of a frame — with very different names.",
+      "options": [
+        {
+          "id": "A",
+          "text": "It was a spare"
+        },
+        {
+          "id": "B",
+          "text": "It was a strike"
+        },
+        {
+          "id": "C",
+          "text": "The scorekeeper erred"
+        },
+        {
+          "id": "D",
+          "text": "Tom fouled the line"
+        }
+      ],
+      "correctOptionId": "A",
+      "explanation": "Since Tom's first ball of the frame toppled nothing, all ten pins fell on his second ball — by scoring rules that is a spare, not a strike, so the scorekeeper was right. B ignores 'no pin had fallen beforehand'; C and D both violate 'no rule was broken' (and a foul would score zero, not a spare)."
+    }
+  ]
 }
