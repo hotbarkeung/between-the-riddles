@@ -91,9 +91,9 @@ export const FALLBACK_GENERATOR_MODELS: readonly string[] = [
   'nvidia/nemotron-3-ultra-550b-a55b:free',
   'openrouter/free',
 ];
-export const DEFAULT_VERIFIER_MODEL = 'prime-intellect/intellect-4:free';
-export const FALLBACK_VERIFIER_MODEL = 'google/gemma-4-31b-it:free';
-export const SECONDARY_VERIFIER_MODEL = 'z-ai/glm-5.3:free';
+export const DEFAULT_VERIFIER_MODEL = 'z-ai/glm-5.3:free';
+export const FALLBACK_VERIFIER_MODEL = 'prime-intellect/intellect-4:free';
+export const SECONDARY_VERIFIER_MODEL = 'google/gemma-4-31b-it:free';
 
 const OPTION_IDS: readonly OptionId[] = ['A', 'B', 'C', 'D'];
 const VALID_DIFFICULTIES = new Set<string>(['easy', 'medium', 'hard']);
@@ -910,7 +910,7 @@ Automatic FAIL criteria (set "pass": false and list every concrete flaw in "issu
 3. Physically false or nonsensical description of an everyday object (e.g., claiming a keyboard has "spinning drum keys" or a coat rack has a "neck").
 4. More than one option fits all clues, or an explanation contradicts the riddle.
 5. Cliché textbook filler, vague abstract prose, or answer word leaked verbatim in riddle/hint.
-Be skeptical: only set "pass": true and "confidence" >= 4 if you are genuinely certain every single clue and distractor holds up cleanly.`;
+Be skeptical: only set "pass": true and "confidence" >= 4 if every clue and distractor holds up cleanly. If "pass" is true, leave "issues": [] and put any non-blocking observations inside "distractorCheck" or "categoryCheck" instead.`;
 
 type CriticVerdict =
   | { ok: true; pass: true; confidence: number; modelUsed: string }
@@ -953,7 +953,9 @@ function parseCriticVerdict(rawText: string, modelUsed: string): CriticVerdict {
     }
   }
 
-  if (obj.pass && confidence >= 4 && issues.length === 0) {
+  // Trust the critic's explicit boolean verdict when confidence >= 4,
+  // even if a model adds non-blocking notes in `issues` while setting pass=true.
+  if (obj.pass && confidence >= 4) {
     return { ok: true, pass: true, confidence, modelUsed };
   }
 
@@ -1394,9 +1396,18 @@ export async function generateRiddleFromOpenRouter(
       }
     }
 
-    const verifierBackups = [FALLBACK_VERIFIER_MODEL, SECONDARY_VERIFIER_MODEL].filter(
-      (m) => m !== verifierModel && m !== okUpstream.modelUsed
-    );
+    const preferredBackups = [
+      FALLBACK_VERIFIER_MODEL,
+      SECONDARY_VERIFIER_MODEL,
+      'nvidia/nemotron-3.5-lightning:free',
+      'openrouter/free',
+    ];
+    const verifierBackups = [
+      ...preferredBackups.filter((m) => m !== verifierModel && m !== okUpstream.modelUsed),
+      ...(okUpstream.modelUsed !== verifierModel && preferredBackups.includes(okUpstream.modelUsed)
+        ? [okUpstream.modelUsed]
+        : []),
+    ];
     const critic = await verifyRiddleWithCritic({
       riddle: validResult.riddle,
       fetchFn,

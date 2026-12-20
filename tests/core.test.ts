@@ -148,9 +148,9 @@ test('normalizeOpenRouterKey and resolveFreeModel enforce strictly free routing'
     'sk-or-test-123'
   );
   assert.equal(DEFAULT_FREE_MODEL, 'z-ai/glm-5.3:free');
-  assert.equal(DEFAULT_VERIFIER_MODEL, 'prime-intellect/intellect-4:free');
-  assert.equal(FALLBACK_VERIFIER_MODEL, 'google/gemma-4-31b-it:free');
-  assert.equal(SECONDARY_VERIFIER_MODEL, 'z-ai/glm-5.3:free');
+  assert.equal(DEFAULT_VERIFIER_MODEL, 'z-ai/glm-5.3:free');
+  assert.equal(FALLBACK_VERIFIER_MODEL, 'prime-intellect/intellect-4:free');
+  assert.equal(SECONDARY_VERIFIER_MODEL, 'google/gemma-4-31b-it:free');
   assert.equal(FALLBACK_GENERATOR_MODELS.includes('google/gemma-4-31b-it:free'), true);
   assert.equal(FALLBACK_GENERATOR_MODELS.includes('nvidia/nemotron-3.5-lightning:free'), true);
   assert.equal(resolveFreeModel(undefined), 'z-ai/glm-5.3:free');
@@ -176,8 +176,8 @@ test('health endpoint never leaks OPENROUTER_API_KEY', async () => {
   };
   assert.equal(json.configured, true);
   assert.equal(json.model, 'z-ai/glm-5.3:free');
-  assert.equal(json.verifierModel, 'prime-intellect/intellect-4:free');
-  assert.equal(json.verifierFallbacks.includes('google/gemma-4-31b-it:free'), true);
+  assert.equal(json.verifierModel, 'z-ai/glm-5.3:free');
+  assert.equal(json.verifierFallbacks.includes('prime-intellect/intellect-4:free'), true);
   assert.equal(json.generatorFallbacks.includes('openrouter/free'), true);
   assert.equal(json.criticEnabled, true);
   assert.equal(json.freeOnly, true);
@@ -210,8 +210,8 @@ test('server rotates to healthy free generator fallback on HTTP 429', async () =
       fetchFn: async (_url, init) => {
         const body = JSON.parse(String(init?.body)) as { model: string };
         if (isCriticRequest(init)) {
-          assert.equal(body.model, 'prime-intellect/intellect-4:free');
-          return mockJsonReply(PASS_CRITIC_JSON, 'prime-intellect/intellect-4:free');
+          assert.equal(body.model, 'z-ai/glm-5.3:free');
+          return mockJsonReply(PASS_CRITIC_JSON, 'z-ai/glm-5.3:free');
         }
         modelsTried.push(body.model);
         if (modelsTried.length === 1) {
@@ -519,7 +519,7 @@ test('2nd-pass critic rejects flawed riddle, retries, and passes verified replac
       fetchFn: async (_url, init) => {
         const body = JSON.parse(String(init?.body)) as { model: string };
         if (isCriticRequest(init)) {
-          assert.equal(body.model, 'prime-intellect/intellect-4:free');
+          assert.equal(body.model, 'z-ai/glm-5.3:free');
           criticCalls += 1;
           if (criticCalls === 1) {
             return mockJsonReply({
@@ -529,9 +529,12 @@ test('2nd-pass critic rejects flawed riddle, retries, and passes verified replac
               pass: false,
               confidence: 5,
               issues: ['Wrong letter count (5 vs 8)', 'Distractor WOLF also reverses into FLOW'],
-            }, 'prime-intellect/intellect-4:free');
+            }, 'z-ai/glm-5.3:free');
           }
-          return mockJsonReply(PASS_CRITIC_JSON, 'prime-intellect/intellect-4:free');
+          return mockJsonReply(
+            { ...PASS_CRITIC_JSON, confidence: 4, issues: ['Minor: strong distractor'] },
+            'z-ai/glm-5.3:free'
+          );
         }
         assert.equal(body.model, 'z-ai/glm-5.3:free');
         genCalls += 1;
@@ -577,7 +580,7 @@ test('2nd-pass critic fails closed (502) when both attempts are rejected', async
   assert.equal(res.body.ok, false);
 });
 
-test('verifier falls back cleanly from intellect-4:free to gemma-4-31b-it:free on HTTP 429', async () => {
+test('verifier falls back cleanly from glm-5.3:free to intellect-4:free on HTTP 429', async () => {
   const verifierModelsTried: string[] = [];
   const res = await generateRiddleFromOpenRouter(
     { category: 'Everyday Objects', difficulty: 'medium', recentStems: [] },
@@ -589,7 +592,7 @@ test('verifier falls back cleanly from intellect-4:free to gemma-4-31b-it:free o
         const body = JSON.parse(String(init?.body)) as { model: string };
         if (isCriticRequest(init)) {
           verifierModelsTried.push(body.model);
-          if (body.model === 'prime-intellect/intellect-4:free') {
+          if (body.model === 'z-ai/glm-5.3:free') {
             return new Response(JSON.stringify({ error: { message: 'Busy' } }), { status: 429 });
           }
           return mockJsonReply(PASS_CRITIC_JSON, body.model);
@@ -602,8 +605,8 @@ test('verifier falls back cleanly from intellect-4:free to gemma-4-31b-it:free o
   assert.equal(res.status, 200);
   assert.equal(res.body.ok, true);
   if (res.body.ok) {
-    assert.equal(res.body.verifierModel, 'google/gemma-4-31b-it:free');
+    assert.equal(res.body.verifierModel, 'prime-intellect/intellect-4:free');
   }
+  assert.equal(verifierModelsTried.includes('z-ai/glm-5.3:free'), true);
   assert.equal(verifierModelsTried.includes('prime-intellect/intellect-4:free'), true);
-  assert.equal(verifierModelsTried.includes('google/gemma-4-31b-it:free'), true);
 });

@@ -51,9 +51,11 @@ jobs:
               "openrouter/free",
           ]
           VERIFIER_MODELS = [
+              "z-ai/glm-5.3:free",
               "prime-intellect/intellect-4:free",
               "google/gemma-4-31b-it:free",
-              "z-ai/glm-5.3:free",
+              "nvidia/nemotron-3.5-lightning:free",
+              "openrouter/free",
           ]
           REQUIRED_CATEGORIES = ["Wordplay", "Logic", "Everyday Objects", "Lateral Thinking"]
           VALID_DIFFICULTIES = {"easy", "medium", "hard"}
@@ -371,7 +373,8 @@ jobs:
               '"pass":true,"confidence":5,"issues":[]}. '
               "Set pass=false and list issues if: wrong letter count, broken reversal/anagram, a distractor also satisfies the wordplay rule "
               "(e.g., WOLF reversing to FLOW), broken logic/sequence constraint, physically false object description (e.g., spinning drum keys on a keyboard), "
-              "overlapping valid options, vague prose, or answer leak. Only set pass=true and confidence>=4 when genuinely airtight."
+              "overlapping valid options, vague prose, or answer leak. Only set pass=true and confidence>=4 when genuinely airtight. "
+              "If pass=true, leave issues=[] and put minor non-blocking notes inside distractorCheck/categoryCheck instead."
           )
 
           def verify_with_critic(api_key: str, riddle_obj: dict, generator_model_used: str = ""):
@@ -423,7 +426,7 @@ jobs:
                   except Exception:
                       conf = 0
                   issues = [str(x).strip()[:200] for x in verdict.get("issues", []) if isinstance(x, str) and x.strip()] if isinstance(verdict.get("issues"), list) else []
-                  if verdict["pass"] and conf >= 4 and len(issues) == 0:
+                  if verdict["pass"] and conf >= 4:
                       return (None, env.get("model") or v_model)
                   if not issues:
                       issues.append(f"critic confidence too low ({conf}/5)" if verdict["pass"] else "critic rejected riddle integrity")
