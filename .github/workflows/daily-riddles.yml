@@ -15,7 +15,7 @@ concurrency:
 jobs:
   generate-daily-riddles:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -23,7 +23,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Generate and strictly validate public/daily-riddles.json via OpenRouter
+      - name: Generate 4 focused single-riddle slots via OpenRouter
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
@@ -36,6 +36,7 @@ jobs:
           import re
           import subprocess
           import sys
+          import textwrap
           import time
           import urllib.error
           import urllib.request
@@ -45,6 +46,28 @@ jobs:
           REQUIRED_CATEGORIES = ["Wordplay", "Logic", "Everyday Objects", "Lateral Thinking"]
           VALID_DIFFICULTIES = {"easy", "medium", "hard"}
           OPTION_IDS = ["A", "B", "C", "D"]
+          SLOT_GAP_SECONDS = 3
+          MAX_ATTEMPTS_PER_SLOT = 3
+
+          CATEGORY_GUIDES = {
+              "Wordplay": (
+                  "Must hinge on an exact, verifiable spelling trick (letter reversal, dropping the first/last letter, "
+                  "anagram, or homophone). Every option should follow the same format, e.g. 'The word \"...\"'. "
+                  "No vague grammar jokes or abstract metaphors."
+              ),
+              "Logic": (
+                  "Must give concrete explicit constraints (order, positions, counts, weights, switches, or mislabeled boxes) "
+                  "with ONE mathematically unique answer. No puns or object metaphors."
+              ),
+              "Everyday Objects": (
+                  "Describe vivid physical action, sound, or mechanism of ONE specific modern or household item. "
+                  "ZERO 'I have X, but no Y' phrasing and verify NO distractor shares all physical clues."
+              ),
+              "Lateral Thinking": (
+                  "Present a short, concrete story/scenario with ONE overlooked assumption (timing, sensory medium, setting, "
+                  "or game context). Do NOT write a 'What am I?' object riddle."
+              ),
+          }
 
           CLICHE_PATTERNS = [
               re.compile(r"\bi have\b[^.?!]{0,40}\b(?:but|yet)\s+no\b", re.I),
@@ -90,6 +113,14 @@ jobs:
               {"notebook", "journal", "diary", "notepad"},
           ]
 
+          STOP_WORDS = {
+              "a", "an", "the", "word", "phrase", "literal", "single", "small", "large",
+              "old", "new", "desk", "pocket", "wooden", "metal", "plastic", "paper",
+              "red", "blue", "dark", "quiet", "loud", "it", "is", "was", "were",
+              "they", "she", "he", "in", "on", "at", "to", "of", "for", "with",
+              "from", "by", "and", "or", "that", "this", "no", "not",
+          }
+
           def clean_key(raw: str) -> str:
               s = raw.strip()
               if s.upper().startswith("OPENROUTER_API_KEY="):
@@ -133,89 +164,134 @@ jobs:
                               return cand[start:i + 1]
               return None
 
-          def validate_riddle(item, idx: int, seen_norms: set, recent_norms: set):
+          def unwrap_single_riddle(data):
+              if not isinstance(data, dict):
+                  return None
+              if "options" in data:
+                  return data
+              riddles = data.get("riddles")
+              if isinstance(riddles, list) and riddles and isinstance(riddles[0], dict):
+                  return riddles[0]
+              for key in ("riddle", "data"):
+                  val = data.get(key)
+                  if isinstance(val, dict):
+                      return val
+              return data
+
+          def normalize_category(raw_cat: str, expected: str) -> str:
+              c = str(raw_cat or "").strip().lower()
+              if "wordplay" in c or "pun" in c:
+                  return "Wordplay"
+              if "logic" in c or "deduct" in c:
+                  return "Logic"
+              if "everyday" in c or "object" in c or "household" in c:
+                  return "Everyday Objects"
+              if "lateral" in c or "creative" in c:
+                  return "Lateral Thinking"
+              return expected
+
+          def validate_single_riddle(item, expected_cat: str, seen_norms: set, recent_norms: set, strict_balance: bool):
               if not isinstance(item, dict):
-                  return f"riddle[{idx}] must be an object"
-              riddle = str(item.get("riddle", "")).strip()
-              category = str(item.get("category", "")).strip()
+                  return "root JSON must be an object"
+              riddle = str(item.get("riddle", "")).replace("\r\n", "\n").strip()
+              category = normalize_category(item.get("category", ""), expected_cat)
               difficulty = str(item.get("difficulty", "")).strip().lower()
-              hint = str(item.get("hint", "")).strip()
-              explanation = str(item.get("explanation", "")).strip()
+              hint = re.sub(r"\s+", " ", str(item.get("hint", "")).strip())
+              explanation = re.sub(r"\s+", " ", str(item.get("explanation", "")).strip())
               correct_id = str(item.get("correctOptionId", "")).strip().upper()
               raw_opts = item.get("options")
 
-              if len(riddle) < 12:
-                  return f"riddle[{idx}] text too short"
-              if category not in REQUIRED_CATEGORIES:
-                  return f"riddle[{idx}] invalid category '{category}'"
+              if len(riddle) < 16:
+                  return "riddle text too short"
+              if category != expected_cat:
+                  return f"category mismatch (expected {expected_cat}, got {category})"
               if difficulty not in VALID_DIFFICULTIES:
-                  return f"riddle[{idx}] invalid difficulty '{difficulty}'"
+                  return f"invalid difficulty '{difficulty}'"
               if len(explanation) < 12:
-                  return f"riddle[{idx}] explanation too short"
-              if len(hint) < 10:
-                  return f"riddle[{idx}] hint too short"
+                  return "explanation too short"
+              if strict_balance and len(hint) < 12:
+                  return "hint missing or too short"
 
               rn = norm(riddle)
               if rn in seen_norms:
-                  return f"riddle[{idx}] duplicates another riddle in this batch"
+                  return "duplicates another riddle generated today"
               if any(rn == s or (len(rn) >= 28 and s.startswith(rn[:52])) for s in recent_norms):
-                  return f"riddle[{idx}] repeats a recent riddle from history"
+                  return "repeats a recent riddle from history"
 
               for pat in CLICHE_PATTERNS:
                   if pat.search(riddle):
-                      return f"riddle[{idx}] uses banned cliché phrasing ({pat.pattern})"
+                      return f"uses banned cliché formula ({pat.pattern})"
 
               if isinstance(raw_opts, dict):
                   if all(isinstance(raw_opts.get(k) or raw_opts.get(k.lower()), str) for k in OPTION_IDS):
                       raw_opts = [{"id": k, "text": (raw_opts.get(k) or raw_opts.get(k.lower())).strip()} for k in OPTION_IDS]
               if not isinstance(raw_opts, list) or len(raw_opts) != 4:
-                  return f"riddle[{idx}] options must be a list of exactly 4 items"
+                  return f"options must be an array of exactly 4 items (keys={list(item.keys())})"
 
               opts = []
               seen_ids, seen_texts = set(), set()
               for j, opt in enumerate(raw_opts):
                   if isinstance(opt, str):
-                      oid, otext = OPTION_IDS[j], opt.strip()
+                      oid, otext = OPTION_IDS[j], re.sub(r"\s+", " ", opt.strip())
                   elif isinstance(opt, dict):
                       oid = str(opt.get("id", "")).strip().upper()
-                      otext = str(opt.get("text", "")).strip()
+                      otext = re.sub(r"\s+", " ", str(opt.get("text", "")).strip())
                   else:
-                      return f"riddle[{idx}].options[{j}] invalid"
+                      return f"options[{j}] invalid"
                   if oid not in OPTION_IDS or oid in seen_ids or not otext:
-                      return f"riddle[{idx}].options[{j}] bad id or empty text"
+                      return f"options[{j}] bad id or empty text"
                   onorm = norm(otext)
                   if onorm in seen_texts:
-                      return f"riddle[{idx}] has duplicate option texts"
+                      return "options must all be distinct"
                   seen_ids.add(oid)
                   seen_texts.add(onorm)
                   opts.append({"id": oid, "text": otext[:140]})
 
               if correct_id not in seen_ids:
-                  return f"riddle[{idx}] invalid correctOptionId '{correct_id}'"
+                  return f"invalid correctOptionId '{correct_id}'"
 
               correct_text = next(o["text"] for o in opts if o["id"] == correct_id)
               core_answer = strip_det(correct_text)
               if core_answer in BANNED_ANSWERS:
-                  return f"riddle[{idx}] uses banned textbook answer '{core_answer}'"
+                  return f"uses banned textbook answer '{core_answer}'"
 
               stripped_opts = [strip_det(o["text"]) for o in opts]
               for cluster in AMBIGUITY_CLUSTERS:
                   hits = [s for s in stripped_opts if any(s == t or s.endswith(f" {t}") for t in cluster)]
                   if len(hits) >= 2:
-                      return f"riddle[{idx}] has ambiguous overlapping options: {hits}"
+                      return f"overlapping ambiguous options: {hits}"
 
               if len(core_answer) >= 4 and " " not in core_answer:
                   leak_re = re.compile(rf"\b{re.escape(core_answer)}\b", re.I)
                   if leak_re.search(riddle) or leak_re.search(hint):
-                      return f"riddle[{idx}] leaks answer '{core_answer}' verbatim in riddle or hint"
+                      return f"leaks answer '{core_answer}' verbatim in riddle or hint"
 
-              lengths = [len(o["text"]) for o in opts]
-              if max(lengths) > 24 and max(lengths) / max(1, min(lengths)) > 2.4:
-                  return f"riddle[{idx}] options have unbalanced lengths"
+              token_sets = [
+                  {w for w in s.split() if len(w) >= 3 and w not in STOP_WORDS}
+                  for s in stripped_opts
+              ]
+              for a_idx in range(4):
+                  for b_idx in range(a_idx + 1, 4):
+                      a, b = token_sets[a_idx], token_sets[b_idx]
+                      if not a or not b:
+                          continue
+                      min_sz = min(len(a), len(b))
+                      if min_sz >= 2 and len(a & b) / min_sz >= 0.8:
+                          return "two options share nearly identical wording"
 
+              if strict_balance:
+                  lengths = [len(o["text"]) for o in opts]
+                  corr_len = len(correct_text)
+                  other_avg = sum(len(o["text"]) for o in opts if o["id"] != correct_id) / 3.0
+                  if (max(lengths) > 24 and max(lengths) / max(1, min(lengths)) > 2.4) or (
+                      corr_len > 22 and corr_len > other_avg * 1.65
+                  ):
+                      return "option lengths are unbalanced"
+
+              lines = [ln.strip() for ln in riddle.split("\n") if ln.strip()][:4]
               seen_norms.add(rn)
               return {
-                  "riddle": riddle[:480],
+                  "riddle": "\n".join(lines)[:480],
                   "category": category,
                   "difficulty": difficulty,
                   "hint": hint[:240],
@@ -223,6 +299,29 @@ jobs:
                   "correctOptionId": correct_id,
                   "explanation": explanation[:420],
               }
+
+          def call_openrouter(api_key: str, messages: list):
+              payload = {
+                  "model": MODEL,
+                  "plugins": [{"id": "response-healing"}],
+                  "response_format": {"type": "json_object"},
+                  "reasoning": {"enabled": False},
+                  "temperature": 0.85,
+                  "max_tokens": 4096,
+                  "messages": messages,
+              }
+              req = urllib.request.Request(
+                  ENDPOINT,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={
+                      "Authorization": f"Bearer {api_key}",
+                      "Content-Type": "application/json",
+                      "X-Title": "Between the Riddles",
+                  },
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
 
           api_key = clean_key(os.environ.get("OPENROUTER_API_KEY", ""))
           if not api_key:
@@ -259,16 +358,18 @@ jobs:
           except Exception:
               pass
 
-          dedup_stems = list(dict.fromkeys(s.replace("\n", " ").strip() for s in recent_stems if s.strip()))[:24]
-          recent_norms = {norm(s) for s in dedup_stems}
-          stems_text = "\n".join(f"- {s}" for s in dedup_stems) if dedup_stems else "(none yet)"
-
           prev_num = int(prev_data.get("issueNumber") or 0)
           next_num = prev_num if prev_data.get("date") == today and prev_num > 0 else prev_num + 1
 
+          difficulty_rotation = [
+              ["easy", "medium", "medium", "hard"],
+              ["medium", "hard", "easy", "medium"],
+              ["medium", "easy", "hard", "medium"],
+          ][next_num % 3]
+
           system_prompt = (
-              "You are a senior puzzle editor crafting original, clever, strictly unambiguous riddles "
-              "(dry, understated, zero filler, zero clichés). Return ONLY one raw JSON object (no markdown fences). "
+              "You are a senior puzzle editor for a literary magazine crafting original, clever, strictly unambiguous riddles "
+              "(dry, understated, zero filler, zero clichés). Return ONLY one raw JSON object (no markdown fences, no commentary). "
               "HARD BANS: "
               "(1) NEVER use 'I have X, but no Y' / 'yet no Y' / 'what has X but no Y' formulas. "
               "(2) NEVER use textbook riddles or classic answers: map, atlas, globe, coin, book, novel, clock, watch, piano, "
@@ -277,160 +378,126 @@ jobs:
               "(3) NEVER put synonyms, subtypes, or overlapping items in the same option list "
               "(e.g., never pair map+globe/atlas, novel+biography/comic book, clock+watch). "
               "(4) NEVER leak the answer word verbatim in the riddle or hint. "
-              "CATEGORY RULES: "
-              "Wordplay = exact verifiable letter drop, reversal, anagram, or homophone; "
-              "Logic = concrete constraints (ordering/counts/labels/weights) with ONE unique solution (no puns); "
-              "Everyday Objects = vivid physical mechanism/action of ONE household item with zero overlapping distractors; "
-              "Lateral Thinking = short concrete scenario with one overlooked assumption (not a 'What am I?' object riddle). "
-              "Keep all 4 options 1-6 words each, identical grammatical form, and closely matched lengths."
+              "Keep all 4 options concise (1-6 words each), identical grammatical form, and closely matched lengths. "
+              "Verify before answering that EVERY distractor fails at least one clue."
           )
 
-          user_prompt = f"""Generate 4 brand-new, original, strictly unambiguous riddles for {today} (Issue #{next_num}):
-          - Riddle 1: category "Wordplay"
-          - Riddle 2: category "Logic"
-          - Riddle 3: category "Everyday Objects"
-          - Riddle 4: category "Lateral Thinking"
-          Vary difficulty across easy, medium, and hard.
+          dedup_history = list(dict.fromkeys(s.replace("\n", " ").strip() for s in recent_stems if s.strip()))[:20]
+          recent_norms = {norm(s) for s in dedup_history}
+          seen_norms = set()
+          generated = []
 
-          Return ONLY this exact JSON structure:
-          {{
-            "riddles": [
-              {{
-                "riddle": "1-3 concise lines using \\n",
-                "category": "Wordplay | Logic | Everyday Objects | Lateral Thinking",
-                "difficulty": "easy | medium | hard",
-                "hint": "one subtle nudge without naming the answer",
-                "options": [
-                  {{ "id": "A", "text": "option 1" }},
-                  {{ "id": "B", "text": "option 2" }},
-                  {{ "id": "C", "text": "option 3" }},
-                  {{ "id": "D", "text": "option 4" }}
-                ],
-                "correctOptionId": "A | B | C | D",
-                "explanation": "1-2 crisp sentences proving why ONLY this answer satisfies every clue"
-              }}
-            ]
-          }}
+          for slot_idx, (category, difficulty) in enumerate(zip(REQUIRED_CATEGORIES, difficulty_rotation)):
+              if slot_idx > 0:
+                  time.sleep(SLOT_GAP_SECONDS)
 
-          Do NOT repeat or paraphrase any recent riddle:
-          {stems_text}"""
+              stems_snapshot = dedup_history + [g["riddle"].replace("\n", " ").strip() for g in generated]
+              stems_block = "\n".join(f"- {s}" for s in stems_snapshot[:24]) if stems_snapshot else "(none yet)"
 
-          messages = [
-              {"role": "system", "content": system_prompt},
-              {"role": "user", "content": user_prompt},
-          ]
+              user_prompt = textwrap.dedent(f"""\
+                  Generate 1 brand-new, original, strictly unambiguous riddle for {today} (Issue #{next_num}).
+                  Required category: {category}
+                  Required difficulty: {difficulty}
+                  Category rule: {CATEGORY_GUIDES[category]}
 
-          validated_riddles = None
-          last_error = "Unknown error"
+                  Return ONLY one raw JSON object with this exact shape:
+                  {{
+                    "riddle": "1-3 concise lines using \\n",
+                    "category": "{category}",
+                    "difficulty": "{difficulty}",
+                    "hint": "one subtle nudge without naming the answer",
+                    "options": [
+                      {{ "id": "A", "text": "option 1" }},
+                      {{ "id": "B", "text": "option 2" }},
+                      {{ "id": "C", "text": "option 3" }},
+                      {{ "id": "D", "text": "option 4" }}
+                    ],
+                    "correctOptionId": "A | B | C | D",
+                    "explanation": "1-2 crisp sentences proving why ONLY the answer fits every clue"
+                  }}
 
-          for attempt in range(1, 5):
-              print(f"Calling OpenRouter Nvidia free model (attempt {attempt}/4)...")
-              payload = {
-                  "model": MODEL,
-                  "plugins": [{"id": "response-healing"}],
-                  "response_format": {"type": "json_object"},
-                  "reasoning": {"enabled": False},
-                  "temperature": 0.85,
-                  "max_tokens": 8192,
-                  "messages": messages,
-              }
-              req = urllib.request.Request(
-                  ENDPOINT,
-                  data=json.dumps(payload).encode("utf-8"),
-                  headers={
-                      "Authorization": f"Bearer {api_key}",
-                      "Content-Type": "application/json",
-                      "X-Title": "Between the Riddles",
-                  },
-                  method="POST",
-              )
-              try:
-                  with urllib.request.urlopen(req, timeout=180) as resp:
-                      envelope = json.loads(resp.read().decode("utf-8"))
-              except urllib.error.HTTPError as e:
-                  body = e.read().decode("utf-8", errors="ignore")
-                  last_error = f"HTTP {e.code}: {body[:200]}"
-                  print(last_error, file=sys.stderr)
-                  if e.code in (401, 403):
-                      break
-                  if attempt < 4:
-                      time.sleep(attempt * 8)
-                  continue
-              except Exception as e:
-                  last_error = f"Network error: {e}"
-                  print(last_error, file=sys.stderr)
-                  if attempt < 4:
-                      time.sleep(attempt * 6)
-                  continue
+                  Do NOT repeat or paraphrase any of these riddles:
+                  {stems_block}""")
 
-              raw_content = (
-                  envelope.get("choices", [{}])[0].get("message", {}).get("content", "")
-              )
-              if not isinstance(raw_content, str) or not raw_content.strip():
-                  last_error = "Empty model response"
-                  if attempt < 4:
-                      time.sleep(6)
-                  continue
+              messages = [
+                  {"role": "system", "content": system_prompt},
+                  {"role": "user", "content": user_prompt},
+              ]
 
-              js = extract_json(raw_content)
-              if not js:
-                  last_error = "No JSON object found in model output"
-                  print(last_error, file=sys.stderr)
-                  continue
+              slot_result = None
+              last_error = "Unknown error"
 
-              try:
-                  data = json.loads(js)
-              except json.JSONDecodeError as e:
-                  last_error = f"Malformed JSON: {e}"
-                  print(last_error, file=sys.stderr)
-                  continue
+              for attempt in range(1, MAX_ATTEMPTS_PER_SLOT + 1):
+                  print(f"[{category}/{difficulty}] Attempt {attempt}/{MAX_ATTEMPTS_PER_SLOT}...")
+                  try:
+                      envelope = call_openrouter(api_key, messages)
+                  except urllib.error.HTTPError as e:
+                      body = e.read().decode("utf-8", errors="ignore")
+                      last_error = f"HTTP {e.code}: {body[:200]}"
+                      print(last_error, file=sys.stderr)
+                      if e.code in (401, 403):
+                          sys.exit(1)
+                      if attempt < MAX_ATTEMPTS_PER_SLOT:
+                          time.sleep(attempt * 8)
+                      continue
+                  except Exception as e:
+                      last_error = f"Network error: {e}"
+                      print(last_error, file=sys.stderr)
+                      if attempt < MAX_ATTEMPTS_PER_SLOT:
+                          time.sleep(attempt * 6)
+                      continue
 
-              items = data.get("riddles")
-              if not isinstance(items, list) or len(items) != 4:
-                  last_error = f"Expected 'riddles' array of length 4 (keys={list(data.keys())})"
-                  print(last_error, file=sys.stderr)
-                  if attempt < 4:
-                      messages.append({"role": "assistant", "content": raw_content[:2000]})
-                      messages.append({"role": "user", "content": f"Rejected: {last_error}. Return ONLY the raw JSON object with 4 riddles."})
-                  continue
+                  raw_content = envelope.get("choices", [{}])[0].get("message", {}).get("content", "")
+                  if not isinstance(raw_content, str) or not raw_content.strip():
+                      last_error = "Empty model response"
+                      continue
 
-              seen_norms = set()
-              results = []
-              err = None
-              for idx, item in enumerate(items):
-                  res = validate_riddle(item, idx, seen_norms, recent_norms)
+                  js = extract_json(raw_content)
+                  if not js:
+                      last_error = "No JSON object found"
+                      continue
+
+                  try:
+                      parsed = json.loads(js)
+                  except json.JSONDecodeError as e:
+                      last_error = f"Malformed JSON: {e}"
+                      continue
+
+                  unwrapped = unwrap_single_riddle(parsed)
+                  res = validate_single_riddle(
+                      unwrapped,
+                      expected_cat=category,
+                      seen_norms=seen_norms,
+                      recent_norms=recent_norms,
+                      strict_balance=(attempt < MAX_ATTEMPTS_PER_SLOT),
+                  )
                   if isinstance(res, str):
-                      err = res
-                      break
-                  results.append(res)
+                      last_error = res
+                      print(f"[{category}] Rejected attempt {attempt}: {res}", file=sys.stderr)
+                      if attempt < MAX_ATTEMPTS_PER_SLOT:
+                          messages.append({"role": "assistant", "content": raw_content[:1200]})
+                          messages.append({
+                              "role": "user",
+                              "content": f"Rejected: {res}. Write a completely different, fresh, strictly unambiguous {category} ({difficulty}) riddle with 4 mutually exclusive, equal-length options. Return ONLY raw JSON.",
+                          })
+                      continue
 
-              if err is not None:
-                  last_error = err
-                  print(f"Validation rejected batch: {err}", file=sys.stderr)
-                  if attempt < 4:
-                      messages.append({"role": "assistant", "content": raw_content[:2000]})
-                      messages.append({"role": "user", "content": f"Rejected: {err}. Rewrite the entire 4-riddle JSON batch strictly following ALL bans, category rules, and option disjointness rules. Return ONLY raw JSON."})
-                  continue
+                  slot_result = res
+                  print(f"[{category}/{difficulty}] Accepted on attempt {attempt}!")
+                  break
 
-              cats = [r["category"] for r in results]
-              if set(cats) != set(REQUIRED_CATEGORIES):
-                  last_error = f"Categories must cover all 4 unique tags, got {cats}"
-                  print(last_error, file=sys.stderr)
-                  if attempt < 4:
-                      messages.append({"role": "assistant", "content": raw_content[:2000]})
-                      messages.append({"role": "user", "content": f"Rejected: {last_error}. Return 1 each for Wordplay, Logic, Everyday Objects, and Lateral Thinking."})
-                  continue
+              if slot_result is None:
+                  print(
+                      f"::error::Slot {category} failed after {MAX_ATTEMPTS_PER_SLOT} attempts ({last_error}). Leaving public/daily-riddles.json untouched.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
 
-              validated_riddles = results
-              break
-
-          if validated_riddles is None:
-              print(f"::error::Failed to generate valid daily riddles ({last_error}). Leaving public/daily-riddles.json untouched.", file=sys.stderr)
-              sys.exit(1)
+              generated.append(slot_result)
 
           merged = []
           seen_keys = set()
-          for entry in validated_riddles + list(prev_data.get("riddles", [])):
+          for entry in generated + list(prev_data.get("riddles", [])):
               if not isinstance(entry, dict) or not isinstance(entry.get("riddle"), str):
                   continue
               k = norm(entry["riddle"])
@@ -450,7 +517,7 @@ jobs:
           with open("public/daily-riddles.json", "w", encoding="utf-8") as f:
               json.dump(out, f, indent=2, ensure_ascii=False)
               f.write("\n")
-          print(f"Successfully generated and strictly validated 4 daily riddles for {today} (Issue #{next_num}).")
+          print(f"Successfully generated 4 focused single-riddle slots for {today} (Issue #{next_num}).")
           PY
 
       - name: Commit and push if public/daily-riddles.json changed

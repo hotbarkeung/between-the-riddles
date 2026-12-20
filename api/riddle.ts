@@ -133,10 +133,7 @@ CATEGORY RULES (strictly obey the requested category):
 
 OPTION BALANCE:
 - Keep all 4 options concise (1-6 words each), identical grammatical form (e.g., all "A [adj] [noun]" or all "The word \\"...\\""), and similar character length.
-- Verify BEFORE responding: read each distractor against EVERY clue in your riddle; if even one distractor also fits, rewrite the clue or swap that distractor.
-
-STYLE REFERENCE ONLY (do NOT copy or reuse this riddle or its answer):
-{"riddle":"I crouch beside loose pages waiting for their edges to drift.\\nPress my flat spine hard and I bite once with silver wire,\\nfolding two tiny legs underneath to keep the story together.","category":"Everyday Objects","difficulty":"medium","hint":"Flip a bound packet of paper over and check the bent metal ends on the back.","options":[{"id":"A","text":"A desk stapler"},{"id":"B","text":"A paper punch"},{"id":"C","text":"A binder clip"},{"id":"D","text":"A tape cutter"}],"correctOptionId":"A","explanation":"A stapler drives a U-shaped wire through sheets and bends both legs flat underneath; none of the other tools use folded wire."}`;
+- Verify BEFORE responding: read each distractor against EVERY clue in your riddle; if even one distractor also fits, rewrite the clue or swap that distractor.`;
 
 function stripControlChars(input: string): string {
   return input.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
