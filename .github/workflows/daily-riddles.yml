@@ -2,7 +2,8 @@ name: Generate Daily Riddles
 
 on:
   schedule:
-    - cron: '0 0 * * *'
+    # Run at 00:10 UTC so OpenRouter's 00:00 UTC daily free-tier reset has completed
+    - cron: '10 0 * * *'
   workflow_dispatch:
 
 permissions:
@@ -392,7 +393,8 @@ jobs:
                       retry_after = e.headers.get("Retry-After", "")
                       last_err = f"critic {v_model} HTTP {e.code} (rem={rl_rem}/{rl_lim} ra={retry_after}) {err_body[:160]}"
                       print(f"[critic] {last_err}; trying next free verifier...", file=sys.stderr)
-                      if e.code == 429 and re.search(r"per-day|daily", err_body, re.I):
+                      if e.code == 429 and (re.search(r"per-day|daily", err_body, re.I) or (rl_rem == "0" and rl_lim != "")):
+                          last_err = f"OpenRouter daily free quota exhausted ({rl_rem}/{rl_lim} remaining, resets 00:00 UTC)"
                           break
                       time.sleep(2)
                       continue
@@ -573,7 +575,8 @@ jobs:
                           print(last_error, file=sys.stderr)
                           if e.code in (401, 403):
                               sys.exit(1)
-                          if e.code == 429 and re.search(r"per-day|daily", body, re.I):
+                          if e.code == 429 and (re.search(r"per-day|daily", body, re.I) or (rl_rem == "0" and rl_lim != "")):
+                              last_error = f"OpenRouter daily free quota exhausted ({rl_rem}/{rl_lim} remaining, resets 00:00 UTC)"
                               daily_cap_hit = True
                               break
                           if e.code in (429, 502, 503, 504):

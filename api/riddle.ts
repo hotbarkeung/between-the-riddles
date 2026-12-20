@@ -1197,14 +1197,17 @@ async function callOpenRouterAttempt(options: {
     }
 
     if (res.status === 429) {
+      const rlRemaining = res.headers.get('x-ratelimit-remaining');
+      const rlLimit = res.headers.get('x-ratelimit-limit');
       const waitMs = computeBackoffMs(
         capacityAttempt,
         res.headers.get('retry-after'),
         options.rngFn
       );
-      const isDailyCap = /per-day|daily/i.test(errText);
+      const isDailyCap =
+        /per-day|daily/i.test(errText) || (rlRemaining === '0' && Boolean(rlLimit));
       console.warn(
-        `[openrouter] ${options.model} HTTP 429 (attempt ${capacityAttempt + 1}/${maxRetries + 1}): ${errMsg}`
+        `[openrouter] ${options.model} HTTP 429 (rem=${rlRemaining ?? '?'}/${rlLimit ?? '?'}, attempt ${capacityAttempt + 1}/${maxRetries + 1}): ${errMsg}`
       );
       if (!isDailyCap && capacityAttempt < maxRetries) {
         await options.sleepFn(waitMs);
@@ -1215,10 +1218,10 @@ async function callOpenRouterAttempt(options: {
         status: 429,
         code: 'RATE_LIMITED',
         message: isDailyCap
-          ? `OpenRouter daily free quota reached (${errMsg}). Serving a curated riddle meanwhile.`
+          ? `OpenRouter daily free quota reached (${rlRemaining ?? '0'}/${rlLimit ?? '50'} remaining, resets 00:00 UTC). Serving a curated riddle meanwhile.`
           : 'OpenRouter free tier is temporarily at capacity (HTTP 429). Serving a curated riddle meanwhile.',
         retryable: !isDailyCap,
-        retryAfterMs: Math.max(15_000, waitMs * 4),
+        retryAfterMs: isDailyCap ? 5 * 60_000 : Math.max(15_000, waitMs * 4),
       };
     }
 
