@@ -1,0 +1,284 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  DEFAULT_FREE_MODEL,
+  generateRiddleFromOpenRouter,
+  handleRiddleHealthRequest,
+  handleRiddlePostRequest,
+  normalizeOpenRouterKey,
+  resolveFreeModel,
+} from '../server/openrouterRiddle.ts';
+import { FALLBACK_RIDDLES } from '../src/data/fallbackRiddles.ts';
+import { computePollStats, generateSimulatedBaseVotes } from '../src/lib/pollMath.ts';
+import { pickFallbackRiddle } from '../src/lib/riddleClient.ts';
+import {
+  isDuplicateStem,
+  parseAndValidateRiddlePayload,
+  shuffleRiddleOptions,
+  validateRiddleObject,
+} from '../src/lib/riddleSchema.ts';
+
+const VALID_SAMPLE_JSON = {
+  riddle: 'I sit beside quiet letters waiting for wax or glue.\nTravel across an ocean on a corner of paper.\nName my role without lifting the flap.',
+  category: 'Everyday Objects',
+  difficulty: 'medium',
+  hint: 'Check the upper right corner before dropping the envelope.',
+  options: [
+    { id: 'A', text: 'A postage stamp' },
+    { id: 'B', text: 'A brass paperclip' },
+    { id: 'C', text: 'A return sticker' },
+    { id: 'D', text: 'A wax seal ring' },
+  ],
+  correctOptionId: 'A',
+  explanation: 'A postage stamp rides on the upper corner and pays for the letter to cross borders.',
+};
+
+test('all 16 bundled fallback riddles pass strict schema validation & category coverage', () => {
+  assert.equal(FALLBACK_RIDDLES.length, 16);
+  const categories = new Set<string>();
+  const difficulties = new Set<string>();
+  const seenStems: string[] = [];
+
+  for (const item of FALLBACK_RIDDLES) {
+    const res = validateRiddleObject(item);
+    assert.equal(res.ok, true, `Fallback riddle failed validation: ${!res.ok ? res.reason : ''}`);
+    if (res.ok) {
+      assert.equal(isDuplicateStem(res.riddle.riddle, seenStems), false, 'Duplicate fallback stem detected');
+      seenStems.push(res.riddle.riddle);
+      categories.add(res.riddle.category);
+      difficulties.add(res.riddle.difficulty);
+    }
+  }
+
+  assert.deepEqual([...categories].sort(), [
+    'Everyday Objects',
+    'Lateral Thinking',
+    'Logic',
+    'Wordplay',
+  ]);
+  assert.deepEqual([...difficulties].sort(), ['easy', 'hard', 'medium']);
+});
+
+test('parseAndValidateRiddlePayload strips markdown code fences and surrounding prose', () => {
+  const fenced = `Sure! Here is your riddle:\n\`\`\`json\n${JSON.stringify(VALID_SAMPLE_JSON)}\n\`\`\`\nEnjoy!`;
+  const res = parseAndValidateRiddlePayload(fenced);
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.riddle.category, 'Everyday Objects');
+    assert.equal(res.riddle.difficulty, 'medium');
+    assert.equal(res.riddle.options.length, 4);
+    assert.equal(res.riddle.correctOptionId, 'A');
+  }
+});
+
+test('parseAndValidateRiddlePayload rejects duplicate options and bad difficulty', () => {
+  const dupOpts = {
+    ...VALID_SAMPLE_JSON,
+    options: [
+      { id: 'A', text: 'Same answer' },
+      { id: 'B', text: 'same answer' },
+      { id: 'C', text: 'Third' },
+      { id: 'D', text: 'Fourth' },
+    ],
+  };
+  assert.equal(parseAndValidateRiddlePayload(JSON.stringify(dupOpts)).ok, false);
+
+  const badDiff = { ...VALID_SAMPLE_JSON, difficulty: 'impossible' };
+  assert.equal(parseAndValidateRiddlePayload(JSON.stringify(badDiff)).ok, false);
+});
+
+test('shuffleRiddleOptions randomizes order while preserving correct answer text and A-D IDs', () => {
+  const base = validateRiddleObject(VALID_SAMPLE_JSON);
+  assert.equal(base.ok, true);
+  if (!base.ok) return;
+
+  const correctText = base.riddle.options.find((o) => o.id === base.riddle.correctOptionId)?.text;
+  const shuffled = shuffleRiddleOptions(base.riddle, () => 0.12);
+  assert.deepEqual(
+    shuffled.options.map((o) => o.id),
+    ['A', 'B', 'C', 'D']
+  );
+  const newCorrectText = shuffled.options.find((o) => o.id === shuffled.correctOptionId)?.text;
+  assert.equal(newCorrectText, correctText);
+  assert.notEqual(shuffled.correctOptionId, 'A');
+});
+
+test('computePollStats always sums to 100% and increments selected vote', () => {
+  const baseVotes = generateSimulatedBaseVotes('r-12345678', 'medium', 2);
+  const options = [{ id: 'A' as const }, { id: 'B' as const }, { id: 'C' as const }, { id: 'D' as const }];
+  const stats = computePollStats(baseVotes, options, 'B');
+  const sumPct = stats.percentages.reduce((a, b) => a + b, 0);
+  assert.equal(sumPct, 100);
+  assert.equal(stats.total, baseVotes.reduce((a, b) => a + b, 0) + 1);
+  assert.equal(stats.counts[1], baseVotes[1] + 1);
+});
+
+test('normalizeOpenRouterKey and resolveFreeModel enforce strictly free routing', () => {
+  assert.equal(
+    normalizeOpenRouterKey('  OPENROUTER_API_KEY="sk-or-test-123"\n '),
+    'sk-or-test-123'
+  );
+  assert.equal(DEFAULT_FREE_MODEL, 'nvidia/nemotron-3.5-lightning:free');
+  assert.equal(resolveFreeModel(undefined), 'nvidia/nemotron-3.5-lightning:free');
+  assert.equal(resolveFreeModel('openrouter/free'), 'openrouter/free');
+  assert.equal(resolveFreeModel('nvidia/nemotron-3.5-lightning:free'), 'nvidia/nemotron-3.5-lightning:free');
+  assert.equal(resolveFreeModel('openai/gpt-4o'), DEFAULT_FREE_MODEL);
+  assert.equal(resolveFreeModel('anthropic/claude-3.5-sonnet'), DEFAULT_FREE_MODEL);
+});
+
+test('health endpoint never leaks OPENROUTER_API_KEY', async () => {
+  const secret = 'sk-or-super-secret-value-999';
+  const res = handleRiddleHealthRequest({ OPENROUTER_API_KEY: secret });
+  const text = await res.text();
+  assert.equal(text.includes(secret), false);
+  const json = JSON.parse(text) as { configured: boolean; model: string; freeOnly: boolean };
+  assert.equal(json.configured, true);
+  assert.equal(json.model, 'nvidia/nemotron-3.5-lightning:free');
+  assert.equal(json.freeOnly, true);
+});
+
+test('server returns MISSING_KEY cleanly when OPENROUTER_API_KEY is absent', async () => {
+  const res = await handleRiddlePostRequest(
+    new Request('http://localhost/api/riddle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ category: 'Logic', difficulty: 'easy', recentStems: [] }),
+    }),
+    { env: {} }
+  );
+  assert.equal(res.status, 503);
+  const json = (await res.json()) as { ok: boolean; code: string };
+  assert.equal(json.ok, false);
+  assert.equal(json.code, 'MISSING_KEY');
+});
+
+test('server retries with backoff on HTTP 429 and succeeds when capacity recovers', async () => {
+  let calls = 0;
+  const slept: number[] = [];
+
+  const result = await generateRiddleFromOpenRouter(
+    { category: 'Any', difficulty: 'medium', recentStems: [] },
+    {
+      env: { OPENROUTER_API_KEY: 'sk-or-fake-key' },
+      sleepFn: async (ms) => {
+        slept.push(ms);
+      },
+      rngFn: () => 0.4,
+      fetchFn: async (_url, init) => {
+        calls += 1;
+        const body = JSON.parse(String(init?.body)) as {
+          model: string;
+          reasoning?: { enabled: boolean };
+        };
+        assert.equal(body.model, 'nvidia/nemotron-3.5-lightning:free');
+        assert.deepEqual(body.reasoning, { enabled: false });
+        if (calls === 1) {
+          return new Response(JSON.stringify({ error: { message: 'Rate limit' } }), {
+            status: 429,
+            headers: { 'Retry-After': '1' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            model: 'google/gemma-test:free',
+            choices: [{ message: { content: JSON.stringify(VALID_SAMPLE_JSON) } }],
+          }),
+          { status: 200 }
+        );
+      },
+    }
+  );
+
+  assert.equal(calls, 2);
+  assert.deepEqual(slept, [1000]);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.ok, true);
+});
+
+test('server returns RATE_LIMITED after exhausting 429 retries', async () => {
+  let calls = 0;
+  const result = await generateRiddleFromOpenRouter(
+    { category: 'Wordplay', difficulty: 'hard', recentStems: [] },
+    {
+      env: { OPENROUTER_API_KEY: 'sk-or-fake-key' },
+      sleepFn: async () => {},
+      rngFn: () => 0.1,
+      fetchFn: async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ error: { message: 'Provider overloaded' } }), {
+          status: 429,
+        });
+      },
+    }
+  );
+
+  assert.equal(calls, 3);
+  assert.equal(result.status, 429);
+  assert.equal(result.body.ok, false);
+  if (!result.body.ok) {
+    assert.equal(result.body.code, 'RATE_LIMITED');
+  }
+});
+
+test('server retries once on malformed JSON then succeeds with valid response', async () => {
+  let calls = 0;
+  const result = await generateRiddleFromOpenRouter(
+    { category: 'Logic', difficulty: 'easy', recentStems: [] },
+    {
+      env: { OPENROUTER_API_KEY: 'sk-or-fake-key' },
+      sleepFn: async () => {},
+      rngFn: () => 0.7,
+      fetchFn: async () => {
+        calls += 1;
+        const content =
+          calls === 1 ? 'Not JSON at all, sorry!' : JSON.stringify(VALID_SAMPLE_JSON);
+        return new Response(
+          JSON.stringify({
+            model: 'openrouter/free',
+            choices: [{ message: { content } }],
+          }),
+          { status: 200 }
+        );
+      },
+    }
+  );
+
+  assert.equal(calls, 2);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.ok, true);
+});
+
+test('server fails fast on HTTP 401 without leaking secret key', async () => {
+  const secret = 'sk-or-do-not-leak-me';
+  let calls = 0;
+  const result = await generateRiddleFromOpenRouter(
+    { category: 'Any', difficulty: 'any', recentStems: [] },
+    {
+      env: { OPENROUTER_API_KEY: secret },
+      sleepFn: async () => {},
+      fetchFn: async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ error: { message: 'Unauthorized' } }), {
+          status: 401,
+        });
+      },
+    }
+  );
+
+  assert.equal(calls, 1);
+  assert.equal(result.status, 401);
+  assert.equal(JSON.stringify(result.body).includes(secret), false);
+});
+
+test('pickFallbackRiddle honors category/difficulty filters and avoids recent stems', () => {
+  const first = pickFallbackRiddle({ category: 'Wordplay', difficulty: 'medium' }, [], () => 0);
+  assert.equal(first.category, 'Wordplay');
+  assert.equal(first.difficulty, 'medium');
+  const second = pickFallbackRiddle(
+    { category: 'Wordplay', difficulty: 'medium' },
+    [first.riddle],
+    () => 0
+  );
+  assert.notEqual(second.stemKey, first.stemKey);
+  assert.equal(second.source, 'fallback');
+});

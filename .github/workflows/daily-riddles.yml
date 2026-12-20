@@ -1,0 +1,217 @@
+name: Generate Daily Riddles
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-riddles-generation
+  cancel-in-progress: false
+
+jobs:
+  generate-daily-riddles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Generate and validate public/daily-riddles.json via OpenRouter
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          CLEAN_KEY="$(printf '%s' "${OPENROUTER_API_KEY:-}" \
+            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+                  -e 's/^OPENROUTER_API_KEY=//' \
+                  -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" \
+            | tr -d '[:space:]')"
+
+          if [ -z "$CLEAN_KEY" ]; then
+            echo "::error::OPENROUTER_API_KEY secret is missing or empty. Add it under Settings -> Secrets and variables -> Actions -> Repository secrets."
+            exit 1
+          fi
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          TODAY="$(date -u +%Y-%m-%d)"
+
+          : > "$TMP_DIR/recent_stems.txt"
+          if [ -f public/daily-riddles.json ] && jq empty public/daily-riddles.json 2>/dev/null; then
+            jq -r '.riddles[]?.riddle // empty' public/daily-riddles.json >> "$TMP_DIR/recent_stems.txt" || true
+          fi
+
+          if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            for sha in $(git log --since="7 days ago" --pretty=format:%H -- public/daily-riddles.json 2>/dev/null | head -n 7); do
+              git show "${sha}:public/daily-riddles.json" 2>/dev/null \
+                | jq -r '.riddles[]?.riddle // empty' >> "$TMP_DIR/recent_stems.txt" 2>/dev/null || true
+            done
+          fi
+
+          RECENT_STEMS="$(awk 'NF && !seen[$0]++' "$TMP_DIR/recent_stems.txt" | head -n 20 | tr '\n' ' ')"
+          if [ -z "$RECENT_STEMS" ]; then
+            RECENT_STEMS="(none yet)"
+          fi
+
+          NEXT_ISSUE_NUM=1
+          if [ -f public/daily-riddles.json ] && jq empty public/daily-riddles.json 2>/dev/null; then
+            PREV_DATE="$(jq -r '.date // ""' public/daily-riddles.json)"
+            PREV_NUM="$(jq -r '.issueNumber // 0' public/daily-riddles.json)"
+            if [ "$PREV_DATE" = "$TODAY" ] && [ "$PREV_NUM" -gt 0 ] 2>/dev/null; then
+              NEXT_ISSUE_NUM="$PREV_NUM"
+            else
+              NEXT_ISSUE_NUM=$(( PREV_NUM + 1 ))
+            fi
+          fi
+
+          SYSTEM_PROMPT='You are a master editorial riddle writer crafting sharp, original, unambiguous riddles (clever, dry, understated, zero clichés). Respond ONLY with a valid JSON object matching the requested schema.'
+
+          USER_PROMPT="$(cat <<EOF
+          Generate 4 brand-new riddles for ${TODAY} (Issue #${NEXT_ISSUE_NUM}): one each for Wordplay, Logic, Everyday Objects, and Lateral Thinking. Vary difficulty across easy, medium, and hard.
+
+          Return ONLY a JSON object with this structure:
+          {
+            "riddles": [
+              {
+                "riddle": "string (1-3 concise lines)",
+                "category": "Wordplay | Logic | Everyday Objects | Lateral Thinking",
+                "difficulty": "easy | medium | hard",
+                "hint": "string (subtle nudge without naming the answer)",
+                "options": [
+                  { "id": "A", "text": "string" },
+                  { "id": "B", "text": "string" },
+                  { "id": "C", "text": "string" },
+                  { "id": "D", "text": "string" }
+                ],
+                "correctOptionId": "A | B | C | D",
+                "explanation": "string (1-2 crisp sentences explaining why the answer fits every clue)"
+              }
+            ]
+          }
+
+          Rules:
+          1. Exactly 4 riddles; each has 4 unique plausible options closely matched in format/length/tone.
+          2. Exactly ONE option matches all clues; avoid tired textbook riddles (echo, shadow, map, towel, piano, clock, candle, stamp, comb, hole, silence).
+          3. Do NOT repeat or paraphrase these recent riddles: ${RECENT_STEMS}
+          EOF
+          )"
+
+          jq -n \
+            --arg sys "$SYSTEM_PROMPT" \
+            --arg usr "$USER_PROMPT" \
+            '{
+              model: "nvidia/nemotron-3.5-lightning:free",
+              plugins: [{ id: "response-healing" }],
+              response_format: { type: "json_object" },
+              reasoning: { enabled: false },
+              temperature: 0.85,
+              max_tokens: 8192,
+              messages: [
+                { role: "system", content: $sys },
+                { role: "user", content: $usr }
+              ]
+            }' > "$TMP_DIR/request.json"
+
+          VALIDATED=false
+          LAST_FAILURE="Unknown error"
+
+          for attempt in 1 2 3; do
+            echo "Calling OpenRouter Nvidia free model (attempt ${attempt}/3)..."
+            HTTP_CODE="$(curl -sS --max-time 180 \
+              -w "%{http_code}" \
+              -o "$TMP_DIR/api_response.json" \
+              -X POST "https://openrouter.ai/api/v1/chat/completions" \
+              -H "Authorization: Bearer ${CLEAN_KEY}" \
+              -H "Content-Type: application/json" \
+              -H "X-Title: Between the Riddles" \
+              -d @"$TMP_DIR/request.json" || echo "000")"
+
+            if [ "$HTTP_CODE" != "200" ]; then
+              ERR_MSG="$(jq -r '.error.message // (.error | tostring) // "Non-200 response"' "$TMP_DIR/api_response.json" 2>/dev/null || echo "Non-200 response")"
+              LAST_FAILURE="OpenRouter HTTP ${HTTP_CODE}: ${ERR_MSG}"
+              echo "${LAST_FAILURE}" >&2
+              if [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "403" ]; then
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep $(( attempt * 8 ))
+              continue
+            fi
+
+            RAW_CONTENT="$(jq -r '.choices[0].message.content // empty' "$TMP_DIR/api_response.json" 2>/dev/null || true)"
+            if [ -z "$RAW_CONTENT" ]; then
+              LAST_FAILURE="Empty choices[0].message.content"
+              [ "$attempt" -lt 3 ] && sleep 6
+              continue
+            fi
+
+            printf '%s\n' "$RAW_CONTENT" > "$TMP_DIR/model_raw.txt"
+            if jq empty "$TMP_DIR/model_raw.txt" 2>/dev/null; then
+              cp "$TMP_DIR/model_raw.txt" "$TMP_DIR/model.json"
+            else
+              sed -e 's/^```json[[:space:]]*//' -e 's/^```[[:space:]]*//' -e 's/[[:space:]]*```$//' \
+                "$TMP_DIR/model_raw.txt" > "$TMP_DIR/model.json"
+            fi
+
+            if jq -e '
+              (type == "object") and
+              (.riddles | type == "array" and length == 4) and
+              (.riddles | all(
+                (type == "object") and
+                (.riddle | type == "string" and length >= 12) and
+                (.category | type == "string" and length > 0) and
+                (.difficulty | type == "string" and (. == "easy" or . == "medium" or . == "hard")) and
+                (.options | type == "array" and length == 4 and all(type == "object" and (.id | type == "string") and (.text | type == "string" and length > 0))) and
+                (.correctOptionId | type == "string" and (. == "A" or . == "B" or . == "C" or . == "D")) and
+                (.explanation | type == "string" and length >= 10)
+              ))
+            ' "$TMP_DIR/model.json" >/dev/null 2>&1; then
+              VALIDATED=true
+              break
+            fi
+
+            LAST_FAILURE="Model JSON failed schema validation"
+            [ "$attempt" -lt 3 ] && sleep 6
+          done
+
+          if [ "$VALIDATED" != "true" ]; then
+            echo "::error::Failed to generate daily riddles (${LAST_FAILURE}). Leaving existing public/daily-riddles.json untouched."
+            exit 1
+          fi
+
+          jq -n \
+            --arg date "$TODAY" \
+            --argjson issueNumber "$NEXT_ISSUE_NUM" \
+            --arg model "nvidia/nemotron-3.5-lightning:free" \
+            --slurpfile fresh "$TMP_DIR/model.json" \
+            --slurpfile prev public/daily-riddles.json \
+            '{
+              date: $date,
+              issueNumber: $issueNumber,
+              model: $model,
+              riddles: (($fresh[0].riddles) + (($prev[0].riddles // [])[0:24]) | unique_by(.riddle) | .[0:28])
+            }' > "$TMP_DIR/candidate.json"
+
+          jq empty "$TMP_DIR/candidate.json"
+          cp "$TMP_DIR/candidate.json" public/daily-riddles.json
+
+      - name: Commit and push if public/daily-riddles.json changed
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain -- public/daily-riddles.json)" ]; then
+            echo "public/daily-riddles.json is unchanged; skipping commit and push."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/daily-riddles.json
+          git commit -m "chore(daily): update daily-riddles.json for $(date -u +%Y-%m-%d)"
+          git push
