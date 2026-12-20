@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_FREE_MODEL,
+  checkRiddleQuality,
   generateRiddleFromOpenRouter,
   handleRiddleHealthRequest,
   handleRiddlePostRequest,
@@ -19,18 +20,18 @@ import {
 } from '../src/lib/riddleSchema.ts';
 
 const VALID_SAMPLE_JSON = {
-  riddle: 'I sit beside quiet letters waiting for wax or glue.\nTravel across an ocean on a corner of paper.\nName my role without lifting the flap.',
+  riddle: 'I turn once on a tiny brass hinge beside your winter sleeve.\nPress my spring clasp shut to hold two stubborn hems together.\nOpen my toothless jaw and the loose cloth slides free.',
   category: 'Everyday Objects',
   difficulty: 'medium',
-  hint: 'Check the upper right corner before dropping the envelope.',
+  hint: 'Look for a quiet fastener tucked along a lapel or collar.',
   options: [
-    { id: 'A', text: 'A postage stamp' },
-    { id: 'B', text: 'A brass paperclip' },
-    { id: 'C', text: 'A return sticker' },
-    { id: 'D', text: 'A wax seal ring' },
+    { id: 'A', text: 'A collar clip' },
+    { id: 'B', text: 'A silk button' },
+    { id: 'C', text: 'A cuff toggle' },
+    { id: 'D', text: 'A belt slider' },
   ],
   correctOptionId: 'A',
-  explanation: 'A postage stamp rides on the upper corner and pays for the letter to cross borders.',
+  explanation: 'A hinged spring collar clip holds hems firmly with a toothless jaw, whereas buttons, toggles, and sliders lack a spring hinge.',
 };
 
 test('all 16 bundled fallback riddles pass strict schema validation & category coverage', () => {
@@ -302,10 +303,10 @@ test('server accepts wrapped/object-map 4-option payloads and still rejects 3-op
                       {
                         ...VALID_SAMPLE_JSON,
                         options: {
-                          A: 'A postage stamp',
-                          B: 'A brass paperclip',
-                          C: 'A return sticker',
-                          D: 'A wax seal ring',
+                          A: 'A collar clip',
+                          B: 'A silk button',
+                          C: 'A cuff toggle',
+                          D: 'A belt slider',
                         },
                       },
                     ],
@@ -348,4 +349,127 @@ test('server accepts wrapped/object-map 4-option payloads and still rejects 3-op
   );
   assert.equal(threeOptsResult.status, 502);
   assert.equal(threeOptsResult.body.ok, false);
+});
+
+test('checkRiddleQuality rejects clichés, banned classic answers, overlapping distractors, and answer leaks', () => {
+  // Textbook cliché stem + overlapping map/atlas/globe distractors
+  const globeCliche = checkRiddleQuality({
+    riddle: 'I have cities, but no houses. I have mountains, but no trees. What am I?',
+    category: 'Lateral Thinking',
+    difficulty: 'medium',
+    hint: 'It represents the world.',
+    options: [
+      { id: 'A', text: 'An atlas' },
+      { id: 'B', text: 'A globe' },
+      { id: 'C', text: 'A map' },
+      { id: 'D', text: 'A chart' },
+    ],
+    correctOptionId: 'B',
+    explanation: 'A globe shows cities and mountains without real houses or trees.',
+  });
+  assert.equal(globeCliche.ok, false);
+  if (!globeCliche.ok) assert.equal(globeCliche.hard, true);
+
+  // Overlapping book/novel/biography/comic book distractors even without cliché stem
+  const overlapCheck = checkRiddleQuality({
+    riddle: 'Shelves bend under my sewn signatures in a hushed room.\nReaders bookmark chapter twelve before turning off the lamp.',
+    category: 'Everyday Objects',
+    difficulty: 'easy',
+    hint: 'Borrowed from a quiet desk or shelf.',
+    options: [
+      { id: 'A', text: 'A comic book' },
+      { id: 'B', text: 'A biography' },
+      { id: 'C', text: 'A thriller' },
+      { id: 'D', text: 'A pamphlet' },
+    ],
+    correctOptionId: 'C',
+    explanation: 'Readers bookmark chapter twelve of a thriller before turning off the lamp.',
+  });
+  assert.equal(overlapCheck.ok, false);
+  if (!overlapCheck.ok) assert.equal(overlapCheck.hard, true);
+
+  // Direct single-word answer leak in riddle or hint
+  const singleWordLeak = checkRiddleQuality({
+    riddle: 'I click loudly twice beside the zipper when winter winds rush past.',
+    category: 'Everyday Objects',
+    difficulty: 'easy',
+    hint: 'It sits neatly beside a brass zipper.',
+    options: [
+      { id: 'A', text: 'A zipper' },
+      { id: 'B', text: 'A magnet' },
+      { id: 'C', text: 'A buckle' },
+      { id: 'D', text: 'A thimble' },
+    ],
+    correctOptionId: 'A',
+    explanation: 'A zipper joins fabric edges quickly with interlocking teeth.',
+  });
+  assert.equal(singleWordLeak.ok, false);
+  if (!singleWordLeak.ok) assert.equal(singleWordLeak.hard, true);
+
+  // Length skew triggers soft rejection
+  const skewed = checkRiddleQuality(
+    {
+      riddle: 'In five letters, reversing me changes drifting water into a forest hunter.',
+      category: 'Wordplay',
+      difficulty: 'medium',
+      hint: 'Spell each candidate backward.',
+      options: [
+        { id: 'A', text: 'A long verbose giveaway dictionary entry phrase' },
+        { id: 'B', text: 'Tide' },
+        { id: 'C', text: 'Step' },
+        { id: 'D', text: 'Note' },
+      ],
+      correctOptionId: 'A',
+      explanation: 'Example verifying length skew triggers soft retry.',
+    },
+    { strictBalance: true }
+  );
+  assert.equal(skewed.ok, false);
+  if (!skewed.ok) assert.equal(skewed.hard, false);
+});
+
+test('server retries once when first model reply is a textbook cliché and returns clean second attempt', async () => {
+  let calls = 0;
+  const res = await generateRiddleFromOpenRouter(
+    { category: 'Everyday Objects', difficulty: 'medium', recentStems: [] },
+    {
+      env: { OPENROUTER_API_KEY: 'sk-or-fake-key' },
+      sleepFn: async () => {},
+      rngFn: () => 0.4,
+      fetchFn: async () => {
+        calls += 1;
+        const payload =
+          calls === 1
+            ? {
+                riddle: 'I have a spine but no bones and rest on a wooden shelf.',
+                category: 'Everyday Objects',
+                difficulty: 'easy',
+                hint: 'You turn my pages.',
+                options: [
+                  { id: 'A', text: 'A novel' },
+                  { id: 'B', text: 'A biography' },
+                  { id: 'C', text: 'A dictionary' },
+                  { id: 'D', text: 'A comic book' },
+                ],
+                correctOptionId: 'A',
+                explanation: 'A novel has a spine without bones and pages you turn.',
+              }
+            : VALID_SAMPLE_JSON;
+        return new Response(
+          JSON.stringify({
+            model: 'nvidia/nemotron-3.5-lightning:free',
+            choices: [{ message: { content: JSON.stringify(payload) } }],
+          }),
+          { status: 200 }
+        );
+      },
+    }
+  );
+
+  assert.equal(calls, 2);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.ok, true);
+  if (res.body.ok) {
+    assert.equal(res.body.attempts, 2);
+  }
 });

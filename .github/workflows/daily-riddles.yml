@@ -23,185 +23,435 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Generate and validate public/daily-riddles.json via OpenRouter
+      - name: Generate and strictly validate public/daily-riddles.json via OpenRouter
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           set -euo pipefail
 
-          CLEAN_KEY="$(printf '%s' "${OPENROUTER_API_KEY:-}" \
-            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
-                  -e 's/^OPENROUTER_API_KEY=//' \
-                  -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" \
-            | tr -d '[:space:]')"
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
 
-          if [ -z "$CLEAN_KEY" ]; then
-            echo "::error::OPENROUTER_API_KEY secret is missing or empty. Add it under Settings -> Secrets and variables -> Actions -> Repository secrets."
-            exit 1
-          fi
+          ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+          MODEL = "nvidia/nemotron-3.5-lightning:free"
+          REQUIRED_CATEGORIES = ["Wordplay", "Logic", "Everyday Objects", "Lateral Thinking"]
+          VALID_DIFFICULTIES = {"easy", "medium", "hard"}
+          OPTION_IDS = ["A", "B", "C", "D"]
 
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
+          CLICHE_PATTERNS = [
+              re.compile(r"\bi have\b[^.?!]{0,40}\b(?:but|yet)\s+no\b", re.I),
+              re.compile(r"\bwhat has\b[^.?!]{0,40}\b(?:but|yet)\s+(?:no|can'?t|cannot|never)\b", re.I),
+              re.compile(r"\bcities\b[^.?!]{0,25}\bno houses\b", re.I),
+              re.compile(r"\bmountains\b[^.?!]{0,25}\bno trees\b", re.I),
+              re.compile(r"\bhead\b[^.?!]{0,25}\bno body\b", re.I),
+              re.compile(r"\bspine\b[^.?!]{0,25}\bno bones\b", re.I),
+              re.compile(r"\bneck\b[^.?!]{0,25}\bno head\b", re.I),
+              re.compile(r"\bhands\b[^.?!]{0,25}\b(?:can'?t|cannot|no)\s+clap\b", re.I),
+              re.compile(r"\bkeys\b[^.?!]{0,25}\b(?:can'?t|cannot|no)\s+(?:open|unlock|locks?)\b", re.I),
+              re.compile(r"\bwetter\b[^.?!]{0,25}\bdries\b", re.I),
+              re.compile(r"\bspeaks?\s+without\s+a\s+mouth\b", re.I),
+              re.compile(r"\bhears?\s+without\s+ears\b", re.I),
+              re.compile(r"\bmore\s+of\s+it\b[^.?!]{0,25}\bless\s+you\s+see\b", re.I),
+              re.compile(r"\bgoes\s+up\b[^.?!]{0,25}\bnever\s+comes\s+down\b", re.I),
+              re.compile(r"\balways\s+in\s+front\s+of\s+you\b[^.?!]{0,25}\bcan'?t\s+see\b", re.I),
+              re.compile(r"\b(?:must|has\s+to)\s+be\s+broken\b[^.?!]{0,25}\bbefore\b", re.I),
+              re.compile(r"\btail\b[^.?!]{0,20}\bno\s+(?:body|dog|cat)\b", re.I),
+          ]
 
-          TODAY="$(date -u +%Y-%m-%d)"
-
-          : > "$TMP_DIR/recent_stems.txt"
-          if [ -f public/daily-riddles.json ] && jq empty public/daily-riddles.json 2>/dev/null; then
-            jq -r '.riddles[]?.riddle // empty' public/daily-riddles.json >> "$TMP_DIR/recent_stems.txt" || true
-          fi
-
-          if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-            for sha in $(git log --since="7 days ago" --pretty=format:%H -- public/daily-riddles.json 2>/dev/null | head -n 7); do
-              git show "${sha}:public/daily-riddles.json" 2>/dev/null \
-                | jq -r '.riddles[]?.riddle // empty' >> "$TMP_DIR/recent_stems.txt" 2>/dev/null || true
-            done
-          fi
-
-          RECENT_STEMS="$(awk 'NF && !seen[$0]++' "$TMP_DIR/recent_stems.txt" | head -n 20 | tr '\n' ' ')"
-          if [ -z "$RECENT_STEMS" ]; then
-            RECENT_STEMS="(none yet)"
-          fi
-
-          NEXT_ISSUE_NUM=1
-          if [ -f public/daily-riddles.json ] && jq empty public/daily-riddles.json 2>/dev/null; then
-            PREV_DATE="$(jq -r '.date // ""' public/daily-riddles.json)"
-            PREV_NUM="$(jq -r '.issueNumber // 0' public/daily-riddles.json)"
-            if [ "$PREV_DATE" = "$TODAY" ] && [ "$PREV_NUM" -gt 0 ] 2>/dev/null; then
-              NEXT_ISSUE_NUM="$PREV_NUM"
-            else
-              NEXT_ISSUE_NUM=$(( PREV_NUM + 1 ))
-            fi
-          fi
-
-          SYSTEM_PROMPT='You are a master editorial riddle writer crafting sharp, original, unambiguous riddles (clever, dry, understated, zero clichés). Respond ONLY with a valid JSON object matching the requested schema.'
-
-          USER_PROMPT="$(cat <<EOF
-          Generate 4 brand-new riddles for ${TODAY} (Issue #${NEXT_ISSUE_NUM}): one each for Wordplay, Logic, Everyday Objects, and Lateral Thinking. Vary difficulty across easy, medium, and hard.
-
-          Return ONLY a JSON object with this structure:
-          {
-            "riddles": [
-              {
-                "riddle": "string (1-3 concise lines)",
-                "category": "Wordplay | Logic | Everyday Objects | Lateral Thinking",
-                "difficulty": "easy | medium | hard",
-                "hint": "string (subtle nudge without naming the answer)",
-                "options": [
-                  { "id": "A", "text": "string" },
-                  { "id": "B", "text": "string" },
-                  { "id": "C", "text": "string" },
-                  { "id": "D", "text": "string" }
-                ],
-                "correctOptionId": "A | B | C | D",
-                "explanation": "string (1-2 crisp sentences explaining why the answer fits every clue)"
-              }
-            ]
+          BANNED_ANSWERS = {
+              "map", "atlas", "globe", "coin", "penny", "quarter", "book", "novel",
+              "clock", "watch", "piano", "towel", "echo", "shadow", "candle", "stamp",
+              "postage stamp", "envelope", "comb", "needle", "hole", "tomorrow",
+              "silence", "breath", "darkness", "mirror", "egg", "sponge", "footsteps",
+              "secret", "promise", "river", "wind", "fire", "keyboard", "coffin",
+              "glove", "age", "bed", "coat rack", "stapler", "desk stapler",
           }
 
-          Rules:
-          1. Exactly 4 riddles; each has 4 unique plausible options closely matched in format/length/tone.
-          2. Exactly ONE option matches all clues; avoid tired textbook riddles (echo, shadow, map, towel, piano, clock, candle, stamp, comb, hole, silence).
-          3. Do NOT repeat or paraphrase these recent riddles: ${RECENT_STEMS}
-          EOF
-          )"
+          AMBIGUITY_CLUSTERS = [
+              {"map", "atlas", "globe", "chart", "satellite image"},
+              {"novel", "book", "biography", "comic book", "dictionary", "encyclopedia", "textbook", "magazine"},
+              {"clock", "watch", "stopwatch", "timer", "hourglass", "sundial"},
+              {"coin", "penny", "nickel", "dime", "quarter", "dollar"},
+              {"river", "stream", "creek", "brook", "canal"},
+              {"mirror", "reflection", "glass", "window"},
+              {"shadow", "silhouette", "shade"},
+              {"chair", "stool", "bench", "sofa", "couch"},
+              {"lamp", "candle", "flashlight", "lantern", "torch"},
+              {"cup", "mug", "glass", "goblet", "tumbler"},
+              {"pen", "pencil", "marker", "crayon"},
+              {"notebook", "journal", "diary", "notepad"},
+          ]
 
-          jq -n \
-            --arg sys "$SYSTEM_PROMPT" \
-            --arg usr "$USER_PROMPT" \
-            '{
-              model: "nvidia/nemotron-3.5-lightning:free",
-              plugins: [{ id: "response-healing" }],
-              response_format: { type: "json_object" },
-              reasoning: { enabled: false },
-              temperature: 0.85,
-              max_tokens: 8192,
-              messages: [
-                { role: "system", content: $sys },
-                { role: "user", content: $usr }
-              ]
-            }' > "$TMP_DIR/request.json"
+          def clean_key(raw: str) -> str:
+              s = raw.strip()
+              if s.upper().startswith("OPENROUTER_API_KEY="):
+                  s = s.split("=", 1)[1].strip()
+              s = s.strip("\"'")
+              return re.sub(r"\s+", "", s)
 
-          VALIDATED=false
-          LAST_FAILURE="Unknown error"
+          def norm(text: str) -> str:
+              s = re.sub(r"[\u201c\u201d\"'`\u2018\u2019]", "", text.lower())
+              s = re.sub(r"[^a-z0-9\s]", " ", s)
+              return re.sub(r"\s+", " ", s).strip()
 
-          for attempt in 1 2 3; do
-            echo "Calling OpenRouter Nvidia free model (attempt ${attempt}/3)..."
-            HTTP_CODE="$(curl -sS --max-time 180 \
-              -w "%{http_code}" \
-              -o "$TMP_DIR/api_response.json" \
-              -X POST "https://openrouter.ai/api/v1/chat/completions" \
-              -H "Authorization: Bearer ${CLEAN_KEY}" \
-              -H "Content-Type: application/json" \
-              -H "X-Title: Between the Riddles" \
-              -d @"$TMP_DIR/request.json" || echo "000")"
+          def strip_det(text: str) -> str:
+              return re.sub(r"^(?:the\s+word|the\s+phrase|a|an|the|some|one)\s+", "", norm(text)).strip()
 
-            if [ "$HTTP_CODE" != "200" ]; then
-              ERR_MSG="$(jq -r '.error.message // (.error | tostring) // "Non-200 response"' "$TMP_DIR/api_response.json" 2>/dev/null || echo "Non-200 response")"
-              LAST_FAILURE="OpenRouter HTTP ${HTTP_CODE}: ${ERR_MSG}"
-              echo "${LAST_FAILURE}" >&2
-              if [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "403" ]; then
-                break
-              fi
-              [ "$attempt" -lt 3 ] && sleep $(( attempt * 8 ))
-              continue
-            fi
+          def extract_json(raw: str):
+              t = raw.lstrip("\ufeff").strip()
+              m = re.search(r"```(?:json)?\s*([\s\S]*?)```", t, re.I)
+              cand = m.group(1).strip() if m else t
+              start = cand.find("{")
+              if start == -1:
+                  return None
+              depth, in_str, esc = 0, False, False
+              for i in range(start, len(cand)):
+                  ch = cand[i]
+                  if esc:
+                      esc = False
+                      continue
+                  if ch == "\\" and in_str:
+                      esc = True
+                      continue
+                  if ch == '"':
+                      in_str = not in_str
+                      continue
+                  if not in_str:
+                      if ch == "{":
+                          depth += 1
+                      elif ch == "}":
+                          depth -= 1
+                          if depth == 0:
+                              return cand[start:i + 1]
+              return None
 
-            RAW_CONTENT="$(jq -r '.choices[0].message.content // empty' "$TMP_DIR/api_response.json" 2>/dev/null || true)"
-            if [ -z "$RAW_CONTENT" ]; then
-              LAST_FAILURE="Empty choices[0].message.content"
-              [ "$attempt" -lt 3 ] && sleep 6
-              continue
-            fi
+          def validate_riddle(item, idx: int, seen_norms: set, recent_norms: set):
+              if not isinstance(item, dict):
+                  return f"riddle[{idx}] must be an object"
+              riddle = str(item.get("riddle", "")).strip()
+              category = str(item.get("category", "")).strip()
+              difficulty = str(item.get("difficulty", "")).strip().lower()
+              hint = str(item.get("hint", "")).strip()
+              explanation = str(item.get("explanation", "")).strip()
+              correct_id = str(item.get("correctOptionId", "")).strip().upper()
+              raw_opts = item.get("options")
 
-            printf '%s\n' "$RAW_CONTENT" > "$TMP_DIR/model_raw.txt"
-            if jq empty "$TMP_DIR/model_raw.txt" 2>/dev/null; then
-              cp "$TMP_DIR/model_raw.txt" "$TMP_DIR/model.json"
-            else
-              sed -e 's/^```json[[:space:]]*//' -e 's/^```[[:space:]]*//' -e 's/[[:space:]]*```$//' \
-                "$TMP_DIR/model_raw.txt" > "$TMP_DIR/model.json"
-            fi
+              if len(riddle) < 12:
+                  return f"riddle[{idx}] text too short"
+              if category not in REQUIRED_CATEGORIES:
+                  return f"riddle[{idx}] invalid category '{category}'"
+              if difficulty not in VALID_DIFFICULTIES:
+                  return f"riddle[{idx}] invalid difficulty '{difficulty}'"
+              if len(explanation) < 12:
+                  return f"riddle[{idx}] explanation too short"
+              if len(hint) < 10:
+                  return f"riddle[{idx}] hint too short"
 
-            if jq -e '
-              (type == "object") and
-              (.riddles | type == "array" and length == 4) and
-              (.riddles | all(
-                (type == "object") and
-                (.riddle | type == "string" and length >= 12) and
-                (.category | type == "string" and length > 0) and
-                (.difficulty | type == "string" and (. == "easy" or . == "medium" or . == "hard")) and
-                (.options | type == "array" and length == 4 and all(type == "object" and (.id | type == "string") and (.text | type == "string" and length > 0))) and
-                (.correctOptionId | type == "string" and (. == "A" or . == "B" or . == "C" or . == "D")) and
-                (.explanation | type == "string" and length >= 10)
-              ))
-            ' "$TMP_DIR/model.json" >/dev/null 2>&1; then
-              VALIDATED=true
+              rn = norm(riddle)
+              if rn in seen_norms:
+                  return f"riddle[{idx}] duplicates another riddle in this batch"
+              if any(rn == s or (len(rn) >= 28 and s.startswith(rn[:52])) for s in recent_norms):
+                  return f"riddle[{idx}] repeats a recent riddle from history"
+
+              for pat in CLICHE_PATTERNS:
+                  if pat.search(riddle):
+                      return f"riddle[{idx}] uses banned cliché phrasing ({pat.pattern})"
+
+              if isinstance(raw_opts, dict):
+                  if all(isinstance(raw_opts.get(k) or raw_opts.get(k.lower()), str) for k in OPTION_IDS):
+                      raw_opts = [{"id": k, "text": (raw_opts.get(k) or raw_opts.get(k.lower())).strip()} for k in OPTION_IDS]
+              if not isinstance(raw_opts, list) or len(raw_opts) != 4:
+                  return f"riddle[{idx}] options must be a list of exactly 4 items"
+
+              opts = []
+              seen_ids, seen_texts = set(), set()
+              for j, opt in enumerate(raw_opts):
+                  if isinstance(opt, str):
+                      oid, otext = OPTION_IDS[j], opt.strip()
+                  elif isinstance(opt, dict):
+                      oid = str(opt.get("id", "")).strip().upper()
+                      otext = str(opt.get("text", "")).strip()
+                  else:
+                      return f"riddle[{idx}].options[{j}] invalid"
+                  if oid not in OPTION_IDS or oid in seen_ids or not otext:
+                      return f"riddle[{idx}].options[{j}] bad id or empty text"
+                  onorm = norm(otext)
+                  if onorm in seen_texts:
+                      return f"riddle[{idx}] has duplicate option texts"
+                  seen_ids.add(oid)
+                  seen_texts.add(onorm)
+                  opts.append({"id": oid, "text": otext[:140]})
+
+              if correct_id not in seen_ids:
+                  return f"riddle[{idx}] invalid correctOptionId '{correct_id}'"
+
+              correct_text = next(o["text"] for o in opts if o["id"] == correct_id)
+              core_answer = strip_det(correct_text)
+              if core_answer in BANNED_ANSWERS:
+                  return f"riddle[{idx}] uses banned textbook answer '{core_answer}'"
+
+              stripped_opts = [strip_det(o["text"]) for o in opts]
+              for cluster in AMBIGUITY_CLUSTERS:
+                  hits = [s for s in stripped_opts if any(s == t or s.endswith(f" {t}") for t in cluster)]
+                  if len(hits) >= 2:
+                      return f"riddle[{idx}] has ambiguous overlapping options: {hits}"
+
+              if len(core_answer) >= 4 and " " not in core_answer:
+                  leak_re = re.compile(rf"\b{re.escape(core_answer)}\b", re.I)
+                  if leak_re.search(riddle) or leak_re.search(hint):
+                      return f"riddle[{idx}] leaks answer '{core_answer}' verbatim in riddle or hint"
+
+              lengths = [len(o["text"]) for o in opts]
+              if max(lengths) > 24 and max(lengths) / max(1, min(lengths)) > 2.4:
+                  return f"riddle[{idx}] options have unbalanced lengths"
+
+              seen_norms.add(rn)
+              return {
+                  "riddle": riddle[:480],
+                  "category": category,
+                  "difficulty": difficulty,
+                  "hint": hint[:240],
+                  "options": opts,
+                  "correctOptionId": correct_id,
+                  "explanation": explanation[:420],
+              }
+
+          api_key = clean_key(os.environ.get("OPENROUTER_API_KEY", ""))
+          if not api_key:
+              print("::error::OPENROUTER_API_KEY secret is missing or empty.", file=sys.stderr)
+              sys.exit(1)
+
+          today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+          recent_stems = []
+          prev_data = {"date": "", "issueNumber": 0, "riddles": []}
+
+          if os.path.exists("public/daily-riddles.json"):
+              try:
+                  with open("public/daily-riddles.json", "r", encoding="utf-8") as f:
+                      prev_data = json.load(f)
+                  for r in prev_data.get("riddles", []):
+                      if isinstance(r, dict) and isinstance(r.get("riddle"), str):
+                          recent_stems.append(r["riddle"])
+              except Exception:
+                  pass
+
+          try:
+              shas = subprocess.check_output(
+                  ["git", "log", "--since=14 days ago", "--pretty=format:%H", "--", "public/daily-riddles.json"],
+                  text=True,
+              ).splitlines()[:10]
+              for sha in shas:
+                  try:
+                      old = json.loads(subprocess.check_output(["git", "show", f"{sha}:public/daily-riddles.json"], text=True))
+                      for r in old.get("riddles", []):
+                          if isinstance(r, dict) and isinstance(r.get("riddle"), str):
+                              recent_stems.append(r["riddle"])
+                  except Exception:
+                      pass
+          except Exception:
+              pass
+
+          dedup_stems = list(dict.fromkeys(s.replace("\n", " ").strip() for s in recent_stems if s.strip()))[:24]
+          recent_norms = {norm(s) for s in dedup_stems}
+          stems_text = "\n".join(f"- {s}" for s in dedup_stems) if dedup_stems else "(none yet)"
+
+          prev_num = int(prev_data.get("issueNumber") or 0)
+          next_num = prev_num if prev_data.get("date") == today and prev_num > 0 else prev_num + 1
+
+          system_prompt = (
+              "You are a senior puzzle editor crafting original, clever, strictly unambiguous riddles "
+              "(dry, understated, zero filler, zero clichés). Return ONLY one raw JSON object (no markdown fences). "
+              "HARD BANS: "
+              "(1) NEVER use 'I have X, but no Y' / 'yet no Y' / 'what has X but no Y' formulas. "
+              "(2) NEVER use textbook riddles or classic answers: map, atlas, globe, coin, book, novel, clock, watch, piano, "
+              "towel, echo, shadow, candle, stamp, envelope, comb, needle, hole, tomorrow, silence, breath, darkness, mirror, "
+              "egg, sponge, footsteps, secret, promise, river, wind, fire, keyboard, coffin, glove, age, bed, coat rack, stapler. "
+              "(3) NEVER put synonyms, subtypes, or overlapping items in the same option list "
+              "(e.g., never pair map+globe/atlas, novel+biography/comic book, clock+watch). "
+              "(4) NEVER leak the answer word verbatim in the riddle or hint. "
+              "CATEGORY RULES: "
+              "Wordplay = exact verifiable letter drop, reversal, anagram, or homophone; "
+              "Logic = concrete constraints (ordering/counts/labels/weights) with ONE unique solution (no puns); "
+              "Everyday Objects = vivid physical mechanism/action of ONE household item with zero overlapping distractors; "
+              "Lateral Thinking = short concrete scenario with one overlooked assumption (not a 'What am I?' object riddle). "
+              "Keep all 4 options 1-6 words each, identical grammatical form, and closely matched lengths."
+          )
+
+          user_prompt = f"""Generate 4 brand-new, original, strictly unambiguous riddles for {today} (Issue #{next_num}):
+          - Riddle 1: category "Wordplay"
+          - Riddle 2: category "Logic"
+          - Riddle 3: category "Everyday Objects"
+          - Riddle 4: category "Lateral Thinking"
+          Vary difficulty across easy, medium, and hard.
+
+          Return ONLY this exact JSON structure:
+          {{
+            "riddles": [
+              {{
+                "riddle": "1-3 concise lines using \\n",
+                "category": "Wordplay | Logic | Everyday Objects | Lateral Thinking",
+                "difficulty": "easy | medium | hard",
+                "hint": "one subtle nudge without naming the answer",
+                "options": [
+                  {{ "id": "A", "text": "option 1" }},
+                  {{ "id": "B", "text": "option 2" }},
+                  {{ "id": "C", "text": "option 3" }},
+                  {{ "id": "D", "text": "option 4" }}
+                ],
+                "correctOptionId": "A | B | C | D",
+                "explanation": "1-2 crisp sentences proving why ONLY this answer satisfies every clue"
+              }}
+            ]
+          }}
+
+          Do NOT repeat or paraphrase any recent riddle:
+          {stems_text}"""
+
+          messages = [
+              {"role": "system", "content": system_prompt},
+              {"role": "user", "content": user_prompt},
+          ]
+
+          validated_riddles = None
+          last_error = "Unknown error"
+
+          for attempt in range(1, 5):
+              print(f"Calling OpenRouter Nvidia free model (attempt {attempt}/4)...")
+              payload = {
+                  "model": MODEL,
+                  "plugins": [{"id": "response-healing"}],
+                  "response_format": {"type": "json_object"},
+                  "reasoning": {"enabled": False},
+                  "temperature": 0.85,
+                  "max_tokens": 8192,
+                  "messages": messages,
+              }
+              req = urllib.request.Request(
+                  ENDPOINT,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={
+                      "Authorization": f"Bearer {api_key}",
+                      "Content-Type": "application/json",
+                      "X-Title": "Between the Riddles",
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=180) as resp:
+                      envelope = json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  body = e.read().decode("utf-8", errors="ignore")
+                  last_error = f"HTTP {e.code}: {body[:200]}"
+                  print(last_error, file=sys.stderr)
+                  if e.code in (401, 403):
+                      break
+                  if attempt < 4:
+                      time.sleep(attempt * 8)
+                  continue
+              except Exception as e:
+                  last_error = f"Network error: {e}"
+                  print(last_error, file=sys.stderr)
+                  if attempt < 4:
+                      time.sleep(attempt * 6)
+                  continue
+
+              raw_content = (
+                  envelope.get("choices", [{}])[0].get("message", {}).get("content", "")
+              )
+              if not isinstance(raw_content, str) or not raw_content.strip():
+                  last_error = "Empty model response"
+                  if attempt < 4:
+                      time.sleep(6)
+                  continue
+
+              js = extract_json(raw_content)
+              if not js:
+                  last_error = "No JSON object found in model output"
+                  print(last_error, file=sys.stderr)
+                  continue
+
+              try:
+                  data = json.loads(js)
+              except json.JSONDecodeError as e:
+                  last_error = f"Malformed JSON: {e}"
+                  print(last_error, file=sys.stderr)
+                  continue
+
+              items = data.get("riddles")
+              if not isinstance(items, list) or len(items) != 4:
+                  last_error = f"Expected 'riddles' array of length 4 (keys={list(data.keys())})"
+                  print(last_error, file=sys.stderr)
+                  if attempt < 4:
+                      messages.append({"role": "assistant", "content": raw_content[:2000]})
+                      messages.append({"role": "user", "content": f"Rejected: {last_error}. Return ONLY the raw JSON object with 4 riddles."})
+                  continue
+
+              seen_norms = set()
+              results = []
+              err = None
+              for idx, item in enumerate(items):
+                  res = validate_riddle(item, idx, seen_norms, recent_norms)
+                  if isinstance(res, str):
+                      err = res
+                      break
+                  results.append(res)
+
+              if err is not None:
+                  last_error = err
+                  print(f"Validation rejected batch: {err}", file=sys.stderr)
+                  if attempt < 4:
+                      messages.append({"role": "assistant", "content": raw_content[:2000]})
+                      messages.append({"role": "user", "content": f"Rejected: {err}. Rewrite the entire 4-riddle JSON batch strictly following ALL bans, category rules, and option disjointness rules. Return ONLY raw JSON."})
+                  continue
+
+              cats = [r["category"] for r in results]
+              if set(cats) != set(REQUIRED_CATEGORIES):
+                  last_error = f"Categories must cover all 4 unique tags, got {cats}"
+                  print(last_error, file=sys.stderr)
+                  if attempt < 4:
+                      messages.append({"role": "assistant", "content": raw_content[:2000]})
+                      messages.append({"role": "user", "content": f"Rejected: {last_error}. Return 1 each for Wordplay, Logic, Everyday Objects, and Lateral Thinking."})
+                  continue
+
+              validated_riddles = results
               break
-            fi
 
-            LAST_FAILURE="Model JSON failed schema validation"
-            [ "$attempt" -lt 3 ] && sleep 6
-          done
+          if validated_riddles is None:
+              print(f"::error::Failed to generate valid daily riddles ({last_error}). Leaving public/daily-riddles.json untouched.", file=sys.stderr)
+              sys.exit(1)
 
-          if [ "$VALIDATED" != "true" ]; then
-            echo "::error::Failed to generate daily riddles (${LAST_FAILURE}). Leaving existing public/daily-riddles.json untouched."
-            exit 1
-          fi
+          merged = []
+          seen_keys = set()
+          for entry in validated_riddles + list(prev_data.get("riddles", [])):
+              if not isinstance(entry, dict) or not isinstance(entry.get("riddle"), str):
+                  continue
+              k = norm(entry["riddle"])
+              if k in seen_keys:
+                  continue
+              seen_keys.add(k)
+              merged.append(entry)
+              if len(merged) >= 28:
+                  break
 
-          jq -n \
-            --arg date "$TODAY" \
-            --argjson issueNumber "$NEXT_ISSUE_NUM" \
-            --arg model "nvidia/nemotron-3.5-lightning:free" \
-            --slurpfile fresh "$TMP_DIR/model.json" \
-            --slurpfile prev public/daily-riddles.json \
-            '{
-              date: $date,
-              issueNumber: $issueNumber,
-              model: $model,
-              riddles: (($fresh[0].riddles) + (($prev[0].riddles // [])[0:24]) | unique_by(.riddle) | .[0:28])
-            }' > "$TMP_DIR/candidate.json"
-
-          jq empty "$TMP_DIR/candidate.json"
-          cp "$TMP_DIR/candidate.json" public/daily-riddles.json
+          out = {
+              "date": today,
+              "issueNumber": next_num,
+              "model": MODEL,
+              "riddles": merged,
+          }
+          with open("public/daily-riddles.json", "w", encoding="utf-8") as f:
+              json.dump(out, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          print(f"Successfully generated and strictly validated 4 daily riddles for {today} (Issue #{next_num}).")
+          PY
 
       - name: Commit and push if public/daily-riddles.json changed
         run: |

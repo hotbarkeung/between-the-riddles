@@ -101,14 +101,14 @@ const MAX_REQUEST_BODY_BYTES = 16_384;
 const MAX_RECENT_STEMS = 20;
 const MAX_STEM_LENGTH = 220;
 
-const SYSTEM_PROMPT = `You are a master editorial riddle writer crafting sharp, original, unambiguous riddles for a minimalist publication in the spirit of "Read Between the Lines" (clever, dry, understated, zero filler, zero clichés).
+const SYSTEM_PROMPT = `You are a senior puzzle editor for a literary magazine crafting original, clever, strictly unambiguous riddles (dry, understated, zero filler, zero clichés).
 
-Return ONLY a single strict JSON object matching this exact schema (no markdown fences, no commentary):
+Return ONLY one raw JSON object matching this exact schema (no markdown fences, no commentary):
 {
-  "riddle": "string (1–3 concise, engaging lines; use \\n between lines if helpful)",
+  "riddle": "string (1-3 concise lines; use \\n between lines)",
   "category": "Wordplay | Logic | Everyday Objects | Lateral Thinking",
   "difficulty": "easy | medium | hard",
-  "hint": "string (one subtle nudge pointing toward a key clue without giving away the answer)",
+  "hint": "string (one subtle nudge pointing to a clue without naming the answer)",
   "options": [
     { "id": "A", "text": "string" },
     { "id": "B", "text": "string" },
@@ -116,15 +116,27 @@ Return ONLY a single strict JSON object matching this exact schema (no markdown 
     { "id": "D", "text": "string" }
   ],
   "correctOptionId": "A | B | C | D",
-  "explanation": "string (1–2 crisp sentences explaining why the answer fits every clue)"
+  "explanation": "string (1-2 crisp sentences proving why the correct option satisfies every clue and why distractors fail)"
 }
 
-Quality & fairness rules:
-1. Originality: Avoid tired textbook riddles ("what has keys that can't open locks", "what gets wetter as it dries", "I speak without a mouth", "what has hands but can't clap", "echo", "shadow", "map", "towel", "piano", "clock", "candle", "envelope", "stamp", "comb", "needle", "hole", "tomorrow", "silence", "breath", "darkness"). Invent a fresh, surprising premise.
-2. Unambiguity: Exactly ONE option must satisfy ALL clues in the riddle. Check every clue against your distractors before answering.
-3. Balanced distractors: All 3 wrong options must be genuinely plausible and closely match the format, word count, capitalization, grammar, and tone of the right answer so readers cannot guess by length or style.
-4. No leaks: Do not put the answer word inside the riddle or hint, and do not mark any option as correct in its text.
-5. Keep the riddle concise (1–3 crisp lines), witty, and readable on a mobile card.`;
+HARD BANS (instant rejection):
+1. NEVER use the "I have [a/an] X, but no Y" / "yet no Y" formula (e.g., "head but no body", "spine but no bones", "cities but no houses", "neck but no head", "hands but cannot clap", "keys that open no locks").
+2. NEVER use textbook riddles or classic answers: map, atlas, globe, coin, book, novel, clock, watch, piano, towel, echo, shadow, candle, stamp, envelope, comb, needle, hole, tomorrow, silence, breath, darkness, mirror, egg, sponge, footsteps, secret, promise, river, wind, fire, keyboard, coffin, glove, age, bed, letter M.
+3. NEVER put synonyms, subtypes, or overlapping items among the 4 options (for example: NEVER include both "map" and "globe"/"atlas", or both "novel" and "biography"/"comic book", or both "clock" and "watch").
+4. NEVER leak the answer word verbatim in "riddle" or "hint".
+
+CATEGORY RULES (strictly obey the requested category):
+- Wordplay: Must hinge on spelling, letter drop, letter reversal, anagram, or homophone with an exact, verifiable transformation (e.g., "drop my first letter..."). Do NOT write vague grammar/meta jokes.
+- Logic: Must give explicit concrete constraints (order, counts, labels, weights, positions) with ONE mathematically unique answer. No puns.
+- Everyday Objects: Describe vivid physical action, mechanism, or context of ONE specific modern/household item — zero "I have X but no Y" phrasing. Check that NO distractor shares all clues.
+- Lateral Thinking: Present a brief, concrete scenario with one overlooked assumption (timing, sensory medium, setting, or game context). Do NOT write a "What am I?" object riddle.
+
+OPTION BALANCE:
+- Keep all 4 options concise (1-6 words each), identical grammatical form (e.g., all "A [adj] [noun]" or all "The word \\"...\\""), and similar character length.
+- Verify BEFORE responding: read each distractor against EVERY clue in your riddle; if even one distractor also fits, rewrite the clue or swap that distractor.
+
+STYLE REFERENCE ONLY (do NOT copy or reuse this riddle or its answer):
+{"riddle":"I crouch beside loose pages waiting for their edges to drift.\\nPress my flat spine hard and I bite once with silver wire,\\nfolding two tiny legs underneath to keep the story together.","category":"Everyday Objects","difficulty":"medium","hint":"Flip a bound packet of paper over and check the bent metal ends on the back.","options":[{"id":"A","text":"A desk stapler"},{"id":"B","text":"A paper punch"},{"id":"C","text":"A binder clip"},{"id":"D","text":"A tape cutter"}],"correctOptionId":"A","explanation":"A stapler drives a U-shaped wire through sheets and bends both legs flat underneath; none of the other tools use folded wire."}`;
 
 function stripControlChars(input: string): string {
   return input.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
@@ -146,6 +158,276 @@ function sanitizeRiddleText(input: string, maxLen = 480): string {
     .trim();
 
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1).trim()}…` : cleaned;
+}
+
+const CLICHE_STEM_PATTERNS: readonly RegExp[] = [
+  /\bi have\b[^.?!]{0,40}\b(?:but|yet)\s+no\b/i,
+  /\bwhat has\b[^.?!]{0,40}\b(?:but|yet)\s+(?:no|can'?t|cannot|never)\b/i,
+  /\bcities\b[^.?!]{0,25}\bno houses\b/i,
+  /\bmountains\b[^.?!]{0,25}\bno trees\b/i,
+  /\bhead\b[^.?!]{0,25}\bno body\b/i,
+  /\bspine\b[^.?!]{0,25}\bno bones\b/i,
+  /\bneck\b[^.?!]{0,25}\bno head\b/i,
+  /\bhands\b[^.?!]{0,25}\b(?:can'?t|cannot|no)\s+clap\b/i,
+  /\bkeys\b[^.?!]{0,25}\b(?:can'?t|cannot|no)\s+(?:open|unlock|locks?)\b/i,
+  /\bwetter\b[^.?!]{0,25}\bdries\b/i,
+  /\bspeaks?\s+without\s+a\s+mouth\b/i,
+  /\bhears?\s+without\s+ears\b/i,
+  /\bmore\s+of\s+it\b[^.?!]{0,25}\bless\s+you\s+see\b/i,
+  /\bgoes\s+up\b[^.?!]{0,25}\bnever\s+comes\s+down\b/i,
+  /\balways\s+in\s+front\s+of\s+you\b[^.?!]{0,25}\bcan'?t\s+see\b/i,
+  /\b(?:must|has\s+to)\s+be\s+broken\b[^.?!]{0,25}\bbefore\b/i,
+  /\btail\b[^.?!]{0,20}\bno\s+(?:body|dog|cat)\b/i,
+];
+
+const BANNED_CLASSIC_ANSWERS = new Set<string>([
+  'map',
+  'atlas',
+  'globe',
+  'coin',
+  'penny',
+  'quarter',
+  'book',
+  'novel',
+  'clock',
+  'watch',
+  'piano',
+  'towel',
+  'echo',
+  'shadow',
+  'candle',
+  'stamp',
+  'postage stamp',
+  'envelope',
+  'comb',
+  'needle',
+  'hole',
+  'tomorrow',
+  'silence',
+  'breath',
+  'darkness',
+  'mirror',
+  'egg',
+  'sponge',
+  'footsteps',
+  'secret',
+  'promise',
+  'river',
+  'wind',
+  'fire',
+  'keyboard',
+  'coffin',
+  'glove',
+  'age',
+  'bed',
+  'coat rack',
+  'stapler',
+  'desk stapler', // style reference example
+]);
+
+const AMBIGUITY_CLUSTERS: readonly (readonly string[])[] = [
+  ['map', 'atlas', 'globe', 'chart', 'satellite image'],
+  ['novel', 'book', 'biography', 'comic book', 'dictionary', 'encyclopedia', 'textbook', 'magazine'],
+  ['clock', 'watch', 'stopwatch', 'timer', 'hourglass', 'sundial'],
+  ['coin', 'penny', 'nickel', 'dime', 'quarter', 'dollar'],
+  ['river', 'stream', 'creek', 'brook', 'canal'],
+  ['mirror', 'reflection', 'glass', 'window'],
+  ['shadow', 'silhouette', 'shade'],
+  ['chair', 'stool', 'bench', 'sofa', 'couch'],
+  ['lamp', 'candle', 'flashlight', 'lantern', 'torch'],
+  ['cup', 'mug', 'glass', 'goblet', 'tumbler'],
+  ['pen', 'pencil', 'marker', 'crayon'],
+  ['notebook', 'journal', 'diary', 'notepad'],
+];
+
+const STOP_WORDS = new Set<string>([
+  'a',
+  'an',
+  'the',
+  'word',
+  'phrase',
+  'literal',
+  'single',
+  'small',
+  'large',
+  'old',
+  'new',
+  'desk',
+  'pocket',
+  'wooden',
+  'metal',
+  'plastic',
+  'paper',
+  'red',
+  'blue',
+  'dark',
+  'quiet',
+  'loud',
+  'it',
+  'is',
+  'was',
+  'were',
+  'they',
+  'she',
+  'he',
+  'in',
+  'on',
+  'at',
+  'to',
+  'of',
+  'for',
+  'with',
+  'from',
+  'by',
+  'and',
+  'or',
+  'that',
+  'this',
+  'no',
+  'not',
+]);
+
+function stripLeadingDeterminers(optionText: string): string {
+  return normalizeStem(optionText)
+    .replace(/^(?:the\s+word|the\s+phrase|a|an|the|some|one)\s+/i, '')
+    .trim();
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function checkRiddleQuality(
+  riddle: RawRiddle,
+  options?: { strictBalance?: boolean }
+): { ok: true } | { ok: false; hard: boolean; reason: string } {
+  const combinedStem = `${riddle.riddle}`;
+
+  // 1. Cliché template detection (hard reject)
+  for (const pattern of CLICHE_STEM_PATTERNS) {
+    if (pattern.test(combinedStem)) {
+      return {
+        ok: false,
+        hard: true,
+        reason: 'Cliché riddle formula detected (avoid "I have X, but no Y" or classic textbook phrasing).',
+      };
+    }
+  }
+
+  const correctOpt = riddle.options.find((o) => o.id === riddle.correctOptionId);
+  if (!correctOpt) {
+    return { ok: false, hard: true, reason: 'Missing correct option.' };
+  }
+
+  // 2. Classic overused answer ban (hard reject)
+  const coreAnswer = stripLeadingDeterminers(correctOpt.text);
+  if (BANNED_CLASSIC_ANSWERS.has(coreAnswer)) {
+    return {
+      ok: false,
+      hard: true,
+      reason: `Overused classic riddle answer "${coreAnswer}" is banned; invent an original premise and answer.`,
+    };
+  }
+
+  // 3. Synonym / subtype ambiguity cluster check across the 4 options (hard reject)
+  const strippedOptions = riddle.options.map((o) => stripLeadingDeterminers(o.text));
+  for (const cluster of AMBIGUITY_CLUSTERS) {
+    const matches = strippedOptions.filter((opt) =>
+      cluster.some((term) => opt === term || opt.endsWith(` ${term}`))
+    );
+    if (matches.length >= 2) {
+      return {
+        ok: false,
+        hard: true,
+        reason: `Ambiguous overlapping options detected (${matches.join(' vs. ')}). All 4 options must be mutually exclusive.`,
+      };
+    }
+  }
+
+  // 4. Direct answer leak inside riddle or hint (hard reject)
+  const isWordplayTransformation = riddle.category === 'Wordplay';
+  if (!isWordplayTransformation && coreAnswer.length >= 4 && !coreAnswer.includes(' ')) {
+    const leakRe = new RegExp(`\\b${escapeRegExp(coreAnswer)}\\b`, 'i');
+    if (leakRe.test(riddle.riddle)) {
+      return {
+        ok: false,
+        hard: true,
+        reason: `Riddle text leaks the answer "${coreAnswer}" verbatim.`,
+      };
+    }
+    if (riddle.hint && leakRe.test(riddle.hint)) {
+      return {
+        ok: false,
+        hard: true,
+        reason: `Hint leaks the answer "${coreAnswer}" verbatim.`,
+      };
+    }
+  } else if (isWordplayTransformation && coreAnswer.length >= 4 && !coreAnswer.includes(' ')) {
+    // Even in Wordplay, never give the exact answer word away verbatim
+    const leakRe = new RegExp(`\\b${escapeRegExp(coreAnswer)}\\b`, 'i');
+    if (leakRe.test(riddle.riddle) || (riddle.hint && leakRe.test(riddle.hint))) {
+      return {
+        ok: false,
+        hard: true,
+        reason: `Wordplay riddle or hint leaks the exact target word "${coreAnswer}".`,
+      };
+    }
+  }
+
+  // 5. Reject options that are near-duplicates sharing all significant content words
+  const tokenSets = strippedOptions.map(
+    (s) => new Set(s.split(' ').filter((w) => w.length >= 3 && !STOP_WORDS.has(w)))
+  );
+  for (let i = 0; i < tokenSets.length; i += 1) {
+    for (let j = i + 1; j < tokenSets.length; j += 1) {
+      const a = tokenSets[i];
+      const b = tokenSets[j];
+      if (a.size === 0 || b.size === 0) continue;
+      const intersection = [...a].filter((w) => b.has(w)).length;
+      const minSize = Math.min(a.size, b.size);
+      if (minSize >= 2 && intersection / minSize >= 0.8) {
+        return {
+          ok: false,
+          hard: true,
+          reason: 'Two options share nearly identical wording and may both look correct.',
+        };
+      }
+    }
+  }
+
+  // 6. Soft balance check (triggers retry on attempt 0): prevent giveaway option length skew
+  if (options?.strictBalance !== false) {
+    const lengths = riddle.options.map((o) => o.text.trim().length);
+    const minLen = Math.min(...lengths);
+    const maxLen = Math.max(...lengths);
+    const correctLen = correctOpt.text.trim().length;
+    const distractorLengths = riddle.options
+      .filter((o) => o.id !== riddle.correctOptionId)
+      .map((o) => o.text.trim().length);
+    const avgDistractorLen =
+      distractorLengths.reduce((acc, n) => acc + n, 0) / distractorLengths.length;
+
+    if (
+      (maxLen > 24 && maxLen / Math.max(1, minLen) > 2.4) ||
+      (correctLen > 22 && correctLen > avgDistractorLen * 1.65)
+    ) {
+      return {
+        ok: false,
+        hard: false,
+        reason: 'Option lengths are unbalanced; keep all 4 choices closely matched in word count and format.',
+      };
+    }
+
+    if (!riddle.hint || riddle.hint.length < 12) {
+      return {
+        ok: false,
+        hard: false,
+        reason: 'Provide a concise, subtle editorial hint.',
+      };
+    }
+  }
+
+  return { ok: true };
 }
 
 function normalizeCategoryLabel(raw: string): string {
@@ -500,16 +782,16 @@ function buildUserPrompt(payload: ParsedRequestPayload): string {
       : '(none yet)';
 
   return [
-    `Generate 1 brand-new clever riddle.`,
+    `Generate 1 brand-new, original, strictly unambiguous riddle.`,
     `Requested category: ${requestedCategory}`,
     `Requested difficulty: ${requestedDifficulty}`,
     ``,
-    `Return ONLY a raw JSON object with this exact shape:`,
+    `Return ONLY one raw JSON object with this exact shape:`,
     `{`,
     `  "riddle": "1-3 concise lines",`,
     `  "category": "Wordplay | Logic | Everyday Objects | Lateral Thinking",`,
     `  "difficulty": "easy | medium | hard",`,
-    `  "hint": "subtle nudge without naming the answer",`,
+    `  "hint": "one subtle nudge without naming the answer",`,
     `  "options": [`,
     `    { "id": "A", "text": "option 1" },`,
     `    { "id": "B", "text": "option 2" },`,
@@ -517,10 +799,14 @@ function buildUserPrompt(payload: ParsedRequestPayload): string {
     `    { "id": "D", "text": "option 4" }`,
     `  ],`,
     `  "correctOptionId": "A | B | C | D",`,
-    `  "explanation": "1-2 crisp sentences"`,
+    `  "explanation": "1-2 crisp sentences explaining why ONLY the answer fits every clue"`,
     `}`,
     ``,
-    `Important: "options" MUST be a JSON array containing EXACTLY 4 objects (A, B, C, D).`,
+    `Before outputting, verify:`,
+    `1. NO "I have X, but no Y" phrasing and NO classic riddles (coin, map, globe, atlas, book, novel, clock, shadow, echo, candle, towel, mirror, etc.).`,
+    `2. "options" is a JSON array of EXACTLY 4 mutually exclusive, similarly worded, similar-length choices (NO synonyms or subtypes).`,
+    `3. Exactly ONE choice satisfies EVERY clue.`,
+    `4. The requested category and difficulty are honored accurately.`,
     ``,
     `Do NOT repeat, paraphrase, or reuse the premise/answer of these recent riddles:`,
     stemsBlock,
@@ -870,6 +1156,7 @@ export async function generateRiddleFromOpenRouter(
       payload.recentStems.length > 0 &&
       isDuplicateStem(validResult.riddle.riddle, payload.recentStems)
     ) {
+      lastValidationReason = 'Model repeated a recent riddle stem.';
       console.warn('[openrouter] Model repeated a recent riddle stem; retrying once.');
       messages.push({
         role: 'assistant',
@@ -878,9 +1165,34 @@ export async function generateRiddleFromOpenRouter(
       messages.push({
         role: 'user',
         content:
-          'That riddle duplicates one in the recent list. Generate a completely different riddle with a new answer and return ONLY the raw JSON object.',
+          'That riddle duplicates one in the recent list. Generate a completely different original riddle with a new answer and return ONLY the raw JSON object.',
       });
       continue;
+    }
+
+    const quality = checkRiddleQuality(validResult.riddle, {
+      strictBalance: formatAttempt === 0,
+    });
+    if (!quality.ok) {
+      const qFail = quality as { ok: false; hard: boolean; reason: string };
+      lastValidationReason = qFail.reason;
+      console.warn(
+        `[openrouter] Quality gate rejected attempt ${formatAttempt + 1} (hard=${String(qFail.hard)}): ${qFail.reason}`
+      );
+      if (formatAttempt === 0) {
+        messages.push({
+          role: 'assistant',
+          content: okUpstream.content.slice(0, 1200),
+        });
+        messages.push({
+          role: 'user',
+          content: `Rejected: ${qFail.reason} Write a completely different, fresh, strictly unambiguous riddle in the requested category with 4 mutually exclusive, equal-length options. Return ONLY the raw JSON object.`,
+        });
+        continue;
+      }
+      if (qFail.hard) {
+        break;
+      }
     }
 
     const shuffled = shuffleRiddleOptions(validResult.riddle, rngFn);
