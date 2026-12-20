@@ -282,3 +282,70 @@ test('pickFallbackRiddle honors category/difficulty filters and avoids recent st
   assert.notEqual(second.stemKey, first.stemKey);
   assert.equal(second.source, 'fallback');
 });
+
+test('server accepts wrapped/object-map 4-option payloads and still rejects 3-option arrays', async () => {
+  const wrappedResult = await generateRiddleFromOpenRouter(
+    { category: 'Logic', difficulty: 'medium', recentStems: [] },
+    {
+      env: { OPENROUTER_API_KEY: 'sk-or-fake-key' },
+      sleepFn: async () => {},
+      rngFn: () => 0.3,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            model: 'nvidia/nemotron-3.5-lightning:free',
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    riddles: [
+                      {
+                        ...VALID_SAMPLE_JSON,
+                        options: {
+                          A: 'A postage stamp',
+                          B: 'A brass paperclip',
+                          C: 'A return sticker',
+                          D: 'A wax seal ring',
+                        },
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        ),
+    }
+  );
+  assert.equal(wrappedResult.status, 200);
+  assert.equal(wrappedResult.body.ok, true);
+
+  const threeOptsResult = await generateRiddleFromOpenRouter(
+    { category: 'Logic', difficulty: 'medium', recentStems: [] },
+    {
+      env: { OPENROUTER_API_KEY: 'sk-or-fake-key' },
+      sleepFn: async () => {},
+      rngFn: () => 0.3,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            model: 'nvidia/nemotron-3.5-lightning:free',
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    ...VALID_SAMPLE_JSON,
+                    options: VALID_SAMPLE_JSON.options.slice(0, 3),
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        ),
+    }
+  );
+  assert.equal(threeOptsResult.status, 502);
+  assert.equal(threeOptsResult.body.ok, false);
+});

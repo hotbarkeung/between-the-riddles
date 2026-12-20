@@ -257,9 +257,23 @@ function parseAndValidateRiddlePayload(rawText: string): ValidationResult {
     return { ok: false, reason: 'Root JSON value must be an object.' };
   }
 
-  const obj = parsed as Record<string, unknown>;
+  let obj = parsed as Record<string, unknown>;
+  // Unwrap harmless wrapper objects (e.g., { riddles: [item] } or { data: item })
+  if (obj.options === undefined) {
+    if (Array.isArray(obj.riddles) && obj.riddles.length > 0 && obj.riddles[0] && typeof obj.riddles[0] === 'object') {
+      obj = obj.riddles[0] as Record<string, unknown>;
+    } else if (obj.riddle && typeof obj.riddle === 'object' && !Array.isArray(obj.riddle)) {
+      obj = obj.riddle as Record<string, unknown>;
+    } else if (obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+      obj = obj.data as Record<string, unknown>;
+    }
+  }
+
   if (typeof obj.riddle !== 'string') {
-    return { ok: false, reason: 'Field "riddle" must be a string.' };
+    return {
+      ok: false,
+      reason: `Field "riddle" must be a string (keys=${Object.keys(obj).join(',')}).`,
+    };
   }
   const riddle = sanitizeRiddleText(obj.riddle);
   if (riddle.length < 12) {
@@ -287,8 +301,35 @@ function parseAndValidateRiddlePayload(rawText: string): ValidationResult {
     hint = sanitizeSingleLine(obj.hint, 240);
   }
 
-  if (!Array.isArray(obj.options) || obj.options.length !== 4) {
-    return { ok: false, reason: 'Field "options" must be an array of exactly 4 items.' };
+  // Normalize options array, or { A, B, C, D } map, or 4-string array while enforcing exact count 4
+  let normalizedRawOptions: unknown[] | null = null;
+  if (Array.isArray(obj.options)) {
+    normalizedRawOptions = obj.options.map((entry, idx) => {
+      if (typeof entry === 'string') {
+        return { id: OPTION_IDS[idx], text: entry };
+      }
+      return entry;
+    });
+  } else if (obj.options && typeof obj.options === 'object') {
+    const optMap = obj.options as Record<string, unknown>;
+    if (OPTION_IDS.every((id) => typeof optMap[id] === 'string' || typeof optMap[id.toLowerCase()] === 'string')) {
+      normalizedRawOptions = OPTION_IDS.map((id) => ({
+        id,
+        text: optMap[id] ?? optMap[id.toLowerCase()],
+      }));
+    }
+  }
+
+  if (!normalizedRawOptions || normalizedRawOptions.length !== 4) {
+    const optShape = Array.isArray(obj.options)
+      ? `array(${obj.options.length})`
+      : obj.options && typeof obj.options === 'object'
+        ? `object(${Object.keys(obj.options as Record<string, unknown>).join(',')})`
+        : typeof obj.options;
+    return {
+      ok: false,
+      reason: `Field "options" must be an array of exactly 4 items (got ${optShape}; keys=${Object.keys(obj).join(',')}).`,
+    };
   }
 
   const seenIds = new Set<string>();
@@ -296,7 +337,7 @@ function parseAndValidateRiddlePayload(rawText: string): ValidationResult {
   const optionsList: RiddleOption[] = [];
 
   for (let i = 0; i < 4; i += 1) {
-    const entry = obj.options[i];
+    const entry = normalizedRawOptions[i];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
       return { ok: false, reason: `Option ${i + 1} must be an object with "id" and "text".` };
     }
@@ -462,6 +503,24 @@ function buildUserPrompt(payload: ParsedRequestPayload): string {
     `Generate 1 brand-new clever riddle.`,
     `Requested category: ${requestedCategory}`,
     `Requested difficulty: ${requestedDifficulty}`,
+    ``,
+    `Return ONLY a raw JSON object with this exact shape:`,
+    `{`,
+    `  "riddle": "1-3 concise lines",`,
+    `  "category": "Wordplay | Logic | Everyday Objects | Lateral Thinking",`,
+    `  "difficulty": "easy | medium | hard",`,
+    `  "hint": "subtle nudge without naming the answer",`,
+    `  "options": [`,
+    `    { "id": "A", "text": "option 1" },`,
+    `    { "id": "B", "text": "option 2" },`,
+    `    { "id": "C", "text": "option 3" },`,
+    `    { "id": "D", "text": "option 4" }`,
+    `  ],`,
+    `  "correctOptionId": "A | B | C | D",`,
+    `  "explanation": "1-2 crisp sentences"`,
+    `}`,
+    ``,
+    `Important: "options" MUST be a JSON array containing EXACTLY 4 objects (A, B, C, D).`,
     ``,
     `Do NOT repeat, paraphrase, or reuse the premise/answer of these recent riddles:`,
     stemsBlock,
