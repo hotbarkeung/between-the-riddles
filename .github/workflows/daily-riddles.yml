@@ -42,8 +42,18 @@ jobs:
           import urllib.request
 
           ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-          MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
-          VERIFIER_MODELS = ["prime-intellect/intellect-4:free", "z-ai/glm-5.3:free"]
+          GENERATOR_MODELS = [
+              "z-ai/glm-5.3:free",
+              "google/gemma-4-31b-it:free",
+              "nvidia/nemotron-3.5-lightning:free",
+              "nvidia/nemotron-3-ultra-550b-a55b:free",
+              "openrouter/free",
+          ]
+          VERIFIER_MODELS = [
+              "prime-intellect/intellect-4:free",
+              "google/gemma-4-31b-it:free",
+              "z-ai/glm-5.3:free",
+          ]
           REQUIRED_CATEGORIES = ["Wordplay", "Logic", "Everyday Objects", "Lateral Thinking"]
           VALID_DIFFICULTIES = {"easy", "medium", "hard"}
           OPTION_IDS = ["A", "B", "C", "D"]
@@ -363,20 +373,27 @@ jobs:
               "overlapping valid options, vague prose, or answer leak. Only set pass=true and confidence>=4 when genuinely airtight."
           )
 
-          def verify_with_critic(api_key: str, riddle_obj: dict):
+          def verify_with_critic(api_key: str, riddle_obj: dict, generator_model_used: str = ""):
               critic_messages = [
                   {"role": "system", "content": VERIFIER_SYSTEM_PROMPT},
                   {"role": "user", "content": "Audit this candidate riddle strictly for flaws:\n" + json.dumps(riddle_obj, indent=2)},
               ]
+              ordered_verifiers = [m for m in VERIFIER_MODELS if m != generator_model_used] + [m for m in VERIFIER_MODELS if m == generator_model_used]
               last_err = "verifier unavailable"
-              for v_model in VERIFIER_MODELS:
+              for v_model in ordered_verifiers:
                   try:
                       env = call_openrouter(api_key, v_model, critic_messages, temperature=0.1, max_tokens=3072, is_verifier=True)
                   except urllib.error.HTTPError as e:
                       if e.code in (401, 403):
                           raise
-                      last_err = f"critic {v_model} HTTP {e.code}"
+                      err_body = e.read().decode("utf-8", errors="ignore")
+                      rl_rem = e.headers.get("X-RateLimit-Remaining", "")
+                      rl_lim = e.headers.get("X-RateLimit-Limit", "")
+                      retry_after = e.headers.get("Retry-After", "")
+                      last_err = f"critic {v_model} HTTP {e.code} (rem={rl_rem}/{rl_lim} ra={retry_after}) {err_body[:160]}"
                       print(f"[critic] {last_err}; trying next free verifier...", file=sys.stderr)
+                      if e.code == 429 and re.search(r"per-day|daily", err_body, re.I):
+                          break
                       time.sleep(2)
                       continue
                   except Exception as e:
@@ -415,6 +432,26 @@ jobs:
           if not api_key:
               print("::error::OPENROUTER_API_KEY secret is missing or empty.", file=sys.stderr)
               sys.exit(1)
+
+          # Print non-secret OpenRouter key quota diagnostics (never prints the key itself)
+          try:
+              key_req = urllib.request.Request(
+                  "https://openrouter.ai/api/v1/key",
+                  headers={"Authorization": f"Bearer {api_key}", "User-Agent": "between-the-riddles-ci"},
+              )
+              with urllib.request.urlopen(key_req, timeout=15) as kresp:
+                  kdata = json.loads(kresp.read().decode("utf-8")).get("data", {})
+                  print(
+                      f"[openrouter-key] is_free_tier={kdata.get('is_free_tier')} "
+                      f"usage={kdata.get('usage')} limit={kdata.get('limit')} "
+                      f"limit_remaining={kdata.get('limit_remaining')} rate_limit={kdata.get('rate_limit')}"
+                  )
+          except Exception as e:
+              print(f"[openrouter-key] diagnostic check skipped: {e}", file=sys.stderr)
+
+          active_gen_idx = 0
+          models_used = []
+          verifiers_used = []
 
           today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
           recent_stems = []
@@ -516,22 +553,49 @@ jobs:
               last_error = "Unknown error"
 
               for attempt in range(1, MAX_ATTEMPTS_PER_SLOT + 1):
-                  print(f"[{category}/{difficulty}] Attempt {attempt}/{MAX_ATTEMPTS_PER_SLOT}...")
-                  try:
-                      envelope = call_openrouter(api_key, MODEL, messages)
-                  except urllib.error.HTTPError as e:
-                      body = e.read().decode("utf-8", errors="ignore")
-                      last_error = f"HTTP {e.code}: {body[:200]}"
-                      print(last_error, file=sys.stderr)
-                      if e.code in (401, 403):
-                          sys.exit(1)
+                  envelope = None
+                  used_gen_model = GENERATOR_MODELS[active_gen_idx]
+                  daily_cap_hit = False
+
+                  while active_gen_idx < len(GENERATOR_MODELS):
+                      cand_model = GENERATOR_MODELS[active_gen_idx]
+                      print(f"[{category}/{difficulty}] Attempt {attempt}/{MAX_ATTEMPTS_PER_SLOT} via {cand_model}...")
+                      try:
+                          envelope = call_openrouter(api_key, cand_model, messages)
+                          used_gen_model = envelope.get("model") or cand_model
+                          break
+                      except urllib.error.HTTPError as e:
+                          body = e.read().decode("utf-8", errors="ignore")
+                          rl_rem = e.headers.get("X-RateLimit-Remaining", "")
+                          rl_lim = e.headers.get("X-RateLimit-Limit", "")
+                          retry_after = e.headers.get("Retry-After", "")
+                          last_error = f"{cand_model} HTTP {e.code} (rem={rl_rem}/{rl_lim} ra={retry_after}): {body[:200]}"
+                          print(last_error, file=sys.stderr)
+                          if e.code in (401, 403):
+                              sys.exit(1)
+                          if e.code == 429 and re.search(r"per-day|daily", body, re.I):
+                              daily_cap_hit = True
+                              break
+                          if e.code in (429, 502, 503, 504):
+                              print(f"[{category}] Rotating past unhealthy/busy free model {cand_model}...", file=sys.stderr)
+                              active_gen_idx += 1
+                              time.sleep(2)
+                              continue
+                          break
+                      except Exception as e:
+                          last_error = f"{cand_model} network error: {e}"
+                          print(last_error, file=sys.stderr)
+                          active_gen_idx += 1
+                          time.sleep(2)
+                          continue
+
+                  if daily_cap_hit:
+                      print(f"::error::OpenRouter daily free quota reached ({last_error}). Leaving public/daily-riddles.json untouched.", file=sys.stderr)
+                      sys.exit(1)
+                  if envelope is None:
+                      # Reset to index 0 only if we still have retries left after a brief pause
                       if attempt < MAX_ATTEMPTS_PER_SLOT:
-                          time.sleep(attempt * 8)
-                      continue
-                  except Exception as e:
-                      last_error = f"Network error: {e}"
-                      print(last_error, file=sys.stderr)
-                      if attempt < MAX_ATTEMPTS_PER_SLOT:
+                          active_gen_idx = 0
                           time.sleep(attempt * 6)
                       continue
 
@@ -578,10 +642,10 @@ jobs:
                           time.sleep(2)
                       continue
 
-                  # 2nd-pass critic/verifier gate (strictly free; Intellect-4 -> GLM-5.3 backup)
+                  # 2nd-pass critic/verifier gate (strictly free; prefers a different model bucket)
                   time.sleep(2)
                   try:
-                      critic_err, critic_model_used = verify_with_critic(api_key, res)
+                      critic_err, critic_model_used = verify_with_critic(api_key, res, used_gen_model)
                   except urllib.error.HTTPError as e:
                       critic_err, critic_model_used = f"critic HTTP {e.code}", None
                       if e.code in (401, 403):
@@ -611,7 +675,10 @@ jobs:
                       continue
 
                   slot_result = res
-                  print(f"[{category}/{difficulty}] Accepted & verified by {critic_model_used} on attempt {attempt}!")
+                  models_used.append(used_gen_model)
+                  if critic_model_used:
+                      verifiers_used.append(critic_model_used)
+                  print(f"[{category}/{difficulty}] Generated by {used_gen_model} & verified by {critic_model_used} on attempt {attempt}!")
                   break
 
               if slot_result is None:
@@ -639,8 +706,9 @@ jobs:
           out = {
               "date": today,
               "issueNumber": next_num,
-              "model": MODEL,
-              "verifierModels": VERIFIER_MODELS,
+              "model": models_used[0] if models_used else GENERATOR_MODELS[0],
+              "modelsUsed": list(dict.fromkeys(models_used)),
+              "verifierModels": list(dict.fromkeys(verifiers_used)) or VERIFIER_MODELS,
               "riddles": merged,
           }
           with open("public/daily-riddles.json", "w", encoding="utf-8") as f:

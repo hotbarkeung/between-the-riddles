@@ -84,9 +84,16 @@ interface ChatMessage {
 }
 
 export const OPENROUTER_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
-export const DEFAULT_FREE_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b:free';
+export const DEFAULT_FREE_MODEL = 'z-ai/glm-5.3:free';
+export const FALLBACK_GENERATOR_MODELS: readonly string[] = [
+  'google/gemma-4-31b-it:free',
+  'nvidia/nemotron-3.5-lightning:free',
+  'nvidia/nemotron-3-ultra-550b-a55b:free',
+  'openrouter/free',
+];
 export const DEFAULT_VERIFIER_MODEL = 'prime-intellect/intellect-4:free';
-export const FALLBACK_VERIFIER_MODEL = 'z-ai/glm-5.3:free';
+export const FALLBACK_VERIFIER_MODEL = 'google/gemma-4-31b-it:free';
+export const SECONDARY_VERIFIER_MODEL = 'z-ai/glm-5.3:free';
 
 const OPTION_IDS: readonly OptionId[] = ['A', 'B', 'C', 'D'];
 const VALID_DIFFICULTIES = new Set<string>(['easy', 'medium', 'hard']);
@@ -967,7 +974,7 @@ async function verifyRiddleWithCritic(options: {
   rngFn: () => number;
   apiKey: string;
   model: string;
-  fallbackModel?: string;
+  fallbackModels?: string[];
   referer?: string;
 }): Promise<CriticVerdict> {
   const messages: ChatMessage[] = [
@@ -978,14 +985,14 @@ async function verifyRiddleWithCritic(options: {
     },
   ];
 
-  const candidates =
-    options.fallbackModel && options.fallbackModel !== options.model
-      ? [options.model, options.fallbackModel]
-      : [options.model];
+  const candidates = [options.model, ...(options.fallbackModels ?? [])].filter(
+    (m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx
+  );
 
   let lastUpstreamFailure: UpstreamFailure | null = null;
   for (let i = 0; i < candidates.length; i += 1) {
     const candidateModel = candidates[i];
+    const hasBackup = i + 1 < candidates.length;
     const upstream = await callOpenRouterAttempt({
       fetchFn: options.fetchFn,
       sleepFn: options.sleepFn,
@@ -997,14 +1004,16 @@ async function verifyRiddleWithCritic(options: {
       temperature: 0.1,
       maxTokens: 3072,
       isVerifier: true,
+      maxCapacityRetries: hasBackup ? 0 : MAX_CAPACITY_RETRIES,
     });
 
     if (!upstream.ok) {
       const fail = upstream as UpstreamFailure;
       lastUpstreamFailure = fail;
       const shouldTryBackup =
-        i + 1 < candidates.length &&
-        (fail.status === 429 || fail.status >= 500 || fail.code === 'TIMEOUT');
+        hasBackup &&
+        (fail.status === 429 || fail.status >= 500 || fail.code === 'TIMEOUT') &&
+        !/per-day|daily/i.test(fail.message);
       if (shouldTryBackup) {
         console.warn(
           `[openrouter] Verifier ${candidateModel} returned ${fail.code}; trying free backup ${candidates[i + 1]}.`
@@ -1016,7 +1025,7 @@ async function verifyRiddleWithCritic(options: {
 
     const okUpstream = upstream as UpstreamSuccess;
     const verdict = parseCriticVerdict(okUpstream.content, okUpstream.modelUsed);
-    if (!verdict.ok && i + 1 < candidates.length) {
+    if (!verdict.ok && hasBackup) {
       console.warn(
         `[openrouter] Verifier ${candidateModel} returned unreadable JSON; trying free backup ${candidates[i + 1]}.`
       );
@@ -1048,7 +1057,9 @@ async function callOpenRouterAttempt(options: {
   temperature?: number;
   maxTokens?: number;
   isVerifier?: boolean;
+  maxCapacityRetries?: number;
 }): Promise<UpstreamSuccess | UpstreamFailure> {
+  const maxRetries = options.maxCapacityRetries ?? MAX_CAPACITY_RETRIES;
   let includeStrictJsonExtras = true;
   const lowerModel = options.model.toLowerCase();
   const supportsResponseFormat = !(
@@ -1057,7 +1068,7 @@ async function callOpenRouterAttempt(options: {
     lowerModel.includes('nemotron-3-nano-omni')
   );
 
-  for (let capacityAttempt = 0; capacityAttempt <= MAX_CAPACITY_RETRIES; capacityAttempt += 1) {
+  for (let capacityAttempt = 0; capacityAttempt <= maxRetries; capacityAttempt += 1) {
     const requestBody: Record<string, unknown> = {
       model: options.model,
       temperature: options.temperature ?? 0.85,
@@ -1070,8 +1081,6 @@ async function callOpenRouterAttempt(options: {
         requestBody.response_format = { type: 'json_object' };
       }
       requestBody.plugins = [{ id: 'response-healing' }];
-      // Disable reasoning on Nemotron generators so they emit direct JSON cleanly;
-      // use low reasoning effort on verifier models (Intellect-4 / GLM-5.3) for fast accurate checks.
       if (lowerModel.includes('nemotron')) {
         requestBody.reasoning = { enabled: false };
       } else if (
@@ -1106,9 +1115,9 @@ async function callOpenRouterAttempt(options: {
       clearTimeout(timeoutId);
       const isTimeout = err instanceof Error && err.name === 'AbortError';
       console.error(
-        `[openrouter] ${isTimeout ? 'Timeout' : 'Network failure'} on attempt ${capacityAttempt + 1}.`
+        `[openrouter] ${options.model} ${isTimeout ? 'Timeout' : 'Network failure'} on attempt ${capacityAttempt + 1}.`
       );
-      if (capacityAttempt < MAX_CAPACITY_RETRIES) {
+      if (capacityAttempt < maxRetries) {
         await options.sleepFn(computeBackoffMs(capacityAttempt, null, options.rngFn));
         continue;
       }
@@ -1148,9 +1157,9 @@ async function callOpenRouterAttempt(options: {
 
       if (typeof content !== 'string' || !content.trim()) {
         console.warn(
-          `[openrouter] Empty content from upstream (finish_reason=${String(data?.choices?.[0]?.finish_reason ?? 'unknown')}).`
+          `[openrouter] Empty content from ${options.model} (finish_reason=${String(data?.choices?.[0]?.finish_reason ?? 'unknown')}).`
         );
-        if (capacityAttempt < MAX_CAPACITY_RETRIES) {
+        if (capacityAttempt < maxRetries) {
           await options.sleepFn(computeBackoffMs(capacityAttempt, null, options.rngFn));
           continue;
         }
@@ -1170,7 +1179,7 @@ async function callOpenRouterAttempt(options: {
     const errMsg = extractErrorMessage(errText, `OpenRouter HTTP ${res.status}`);
 
     if (includeStrictJsonExtras && isUnsupportedParamError(res.status, errText)) {
-      console.warn('[openrouter] Retrying free model without optional JSON/reasoning extras.');
+      console.warn(`[openrouter] Retrying ${options.model} without optional JSON/reasoning extras.`);
       includeStrictJsonExtras = false;
       capacityAttempt -= 1;
       continue;
@@ -1193,10 +1202,11 @@ async function callOpenRouterAttempt(options: {
         res.headers.get('retry-after'),
         options.rngFn
       );
+      const isDailyCap = /per-day|daily/i.test(errText);
       console.warn(
-        `[openrouter] HTTP 429 capacity limit (attempt ${capacityAttempt + 1}/${MAX_CAPACITY_RETRIES + 1}).`
+        `[openrouter] ${options.model} HTTP 429 (attempt ${capacityAttempt + 1}/${maxRetries + 1}): ${errMsg}`
       );
-      if (capacityAttempt < MAX_CAPACITY_RETRIES) {
+      if (!isDailyCap && capacityAttempt < maxRetries) {
         await options.sleepFn(waitMs);
         continue;
       }
@@ -1204,15 +1214,17 @@ async function callOpenRouterAttempt(options: {
         ok: false,
         status: 429,
         code: 'RATE_LIMITED',
-        message: 'OpenRouter free tier is temporarily at capacity (HTTP 429). Serving a curated riddle meanwhile.',
-        retryable: true,
+        message: isDailyCap
+          ? `OpenRouter daily free quota reached (${errMsg}). Serving a curated riddle meanwhile.`
+          : 'OpenRouter free tier is temporarily at capacity (HTTP 429). Serving a curated riddle meanwhile.',
+        retryable: !isDailyCap,
         retryAfterMs: Math.max(15_000, waitMs * 4),
       };
     }
 
     if (res.status === 502 || res.status === 503 || res.status === 504) {
-      console.warn(`[openrouter] Upstream HTTP ${res.status} (attempt ${capacityAttempt + 1}).`);
-      if (capacityAttempt < MAX_CAPACITY_RETRIES) {
+      console.warn(`[openrouter] ${options.model} HTTP ${res.status} (attempt ${capacityAttempt + 1}).`);
+      if (capacityAttempt < maxRetries) {
         await options.sleepFn(computeBackoffMs(capacityAttempt, null, options.rngFn));
         continue;
       }
@@ -1225,7 +1237,7 @@ async function callOpenRouterAttempt(options: {
       };
     }
 
-    console.error(`[openrouter] Non-retryable HTTP ${res.status}: ${errMsg}`);
+    console.error(`[openrouter] ${options.model} non-retryable HTTP ${res.status}: ${errMsg}`);
     return {
       ok: false,
       status: res.status >= 400 && res.status < 600 ? res.status : 502,
@@ -1256,6 +1268,9 @@ export async function generateRiddleFromOpenRouter(
     env.OPENROUTER_VERIFIER_MODEL,
     DEFAULT_VERIFIER_MODEL
   );
+  const generatorChain = [model, ...FALLBACK_GENERATOR_MODELS].filter(
+    (m, idx, arr) => arr.indexOf(m) === idx
+  );
   const fetchFn = deps.fetchFn ?? fetch;
   const sleepFn = deps.sleepFn ?? defaultSleep;
   const rngFn = deps.rngFn ?? Math.random;
@@ -1274,6 +1289,7 @@ export async function generateRiddleFromOpenRouter(
 
   const baseUserPrompt = buildUserPrompt(payload);
   let lastValidationReason = 'Invalid model JSON response.';
+  let generatorIdx = 0;
 
   for (let formatAttempt = 0; formatAttempt < 2; formatAttempt += 1) {
     const attemptUserPrompt =
@@ -1286,18 +1302,47 @@ export async function generateRiddleFromOpenRouter(
       { role: 'user', content: attemptUserPrompt },
     ];
 
-    const upstream = await callOpenRouterAttempt({
-      fetchFn,
-      sleepFn,
-      rngFn,
-      apiKey,
-      model,
-      messages,
-      referer,
-    });
+    let upstream: UpstreamSuccess | UpstreamFailure | null = null;
+    while (generatorIdx < generatorChain.length) {
+      const candidateModel = generatorChain[generatorIdx];
+      const hasBackup = generatorIdx + 1 < generatorChain.length;
+      const attemptRes = await callOpenRouterAttempt({
+        fetchFn,
+        sleepFn,
+        rngFn,
+        apiKey,
+        model: candidateModel,
+        messages,
+        referer,
+        maxCapacityRetries: hasBackup ? 0 : MAX_CAPACITY_RETRIES,
+      });
 
-    if (!upstream.ok) {
-      const fail = upstream as UpstreamFailure;
+      if (attemptRes.ok) {
+        upstream = attemptRes;
+        break;
+      }
+
+      const fail = attemptRes as UpstreamFailure;
+      upstream = fail;
+      const isAuthOrDailyCap =
+        fail.code === 'AUTH_ERROR' || /daily free quota/i.test(fail.message);
+      if (!hasBackup || isAuthOrDailyCap) {
+        break;
+      }
+      console.warn(
+        `[openrouter] Generator ${candidateModel} returned ${fail.code}; trying free backup ${generatorChain[generatorIdx + 1]}.`
+      );
+      generatorIdx += 1;
+    }
+
+    if (!upstream || !upstream.ok) {
+      const fail = (upstream ?? {
+        ok: false,
+        status: 502,
+        code: 'UPSTREAM_ERROR',
+        message: 'Unable to reach OpenRouter free tier.',
+        retryable: true,
+      }) as UpstreamFailure;
       return {
         status: fail.status,
         body: {
@@ -1346,7 +1391,9 @@ export async function generateRiddleFromOpenRouter(
       }
     }
 
-    // 2nd-pass free critic/verifier checks factual, math, spelling, and distractor exclusivity
+    const verifierBackups = [FALLBACK_VERIFIER_MODEL, SECONDARY_VERIFIER_MODEL].filter(
+      (m) => m !== verifierModel && m !== okUpstream.modelUsed
+    );
     const critic = await verifyRiddleWithCritic({
       riddle: validResult.riddle,
       fetchFn,
@@ -1354,8 +1401,7 @@ export async function generateRiddleFromOpenRouter(
       rngFn,
       apiKey,
       model: verifierModel,
-      fallbackModel:
-        verifierModel === DEFAULT_VERIFIER_MODEL ? FALLBACK_VERIFIER_MODEL : undefined,
+      fallbackModels: verifierBackups,
       referer,
     });
 
@@ -1427,9 +1473,11 @@ export function handleRiddleHealthRequest(env: EnvLike = process.env): Response 
       ok: true,
       configured,
       model,
+      generatorFallbacks: FALLBACK_GENERATOR_MODELS,
       verifierModel,
-      verifierFallbackModel:
-        verifierModel === DEFAULT_VERIFIER_MODEL ? FALLBACK_VERIFIER_MODEL : null,
+      verifierFallbacks: [FALLBACK_VERIFIER_MODEL, SECONDARY_VERIFIER_MODEL].filter(
+        (m) => m !== verifierModel
+      ),
       criticEnabled: true,
       freeOnly: true,
     }),

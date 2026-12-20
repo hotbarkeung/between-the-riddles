@@ -101,7 +101,7 @@ export const RiddlePollCard: React.FC<RiddlePollCardProps> = ({
             className="text-[11px] font-tabular px-2 py-0.5 rounded"
             style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--muted)' }}
           >
-            nemotron-ultra:free
+            free-tier AI
           </span>
         </div>
 

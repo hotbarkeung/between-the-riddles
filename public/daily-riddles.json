@@ -1,9 +1,10 @@
 {
   "date": "2026-12-20",
   "issueNumber": 1,
-  "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "model": "z-ai/glm-5.3:free",
   "verifierModels": [
     "prime-intellect/intellect-4:free",
+    "google/gemma-4-31b-it:free",
     "z-ai/glm-5.3:free"
   ],
   "riddles": []
