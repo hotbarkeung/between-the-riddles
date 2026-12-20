@@ -300,14 +300,14 @@ jobs:
                   "explanation": explanation[:420],
               }
 
-          def call_openrouter(api_key: str, messages: list):
+          def call_openrouter(api_key: str, messages: list, temperature: float = 0.85, max_tokens: int = 4096):
               payload = {
                   "model": MODEL,
                   "plugins": [{"id": "response-healing"}],
                   "response_format": {"type": "json_object"},
                   "reasoning": {"enabled": False},
-                  "temperature": 0.85,
-                  "max_tokens": 4096,
+                  "temperature": temperature,
+                  "max_tokens": max_tokens,
                   "messages": messages,
               }
               req = urllib.request.Request(
@@ -322,6 +322,45 @@ jobs:
               )
               with urllib.request.urlopen(req, timeout=120) as resp:
                   return json.loads(resp.read().decode("utf-8"))
+
+          VERIFIER_SYSTEM_PROMPT = (
+              "You are a ruthless puzzle fact-checker and logic critic. Audit the candidate riddle JSON strictly "
+              "for factual, mechanical, mathematical, spelling, and distractor flaws. "
+              "Return ONLY one raw JSON object (no markdown fences): "
+              '{"factAndLogicCheck":"step-by-step verification of EVERY clue, letter count, reversal/anagram/drop, math constraint, and real physical property",'
+              '"distractorCheck":"check EACH wrong option against EVERY clue; flag any wrong option that also fits or reverses into a real English word",'
+              '"categoryCheck":"confirm category matches and neither riddle nor hint leaks the answer",'
+              '"pass":true,"confidence":5,"issues":[]}. '
+              "Set pass=false and list issues if: wrong letter count, broken reversal/anagram, a distractor also satisfies the wordplay rule "
+              "(e.g., WOLF reversing to FLOW), broken logic/sequence constraint, physically false object description (e.g., spinning drum keys on a keyboard), "
+              "overlapping valid options, vague prose, or answer leak. Only set pass=true and confidence>=4 when genuinely airtight."
+          )
+
+          def verify_with_critic(api_key: str, riddle_obj: dict):
+              critic_messages = [
+                  {"role": "system", "content": VERIFIER_SYSTEM_PROMPT},
+                  {"role": "user", "content": "Audit this candidate riddle strictly for flaws:\n" + json.dumps(riddle_obj, indent=2)},
+              ]
+              env = call_openrouter(api_key, critic_messages, temperature=0.1, max_tokens=2048)
+              raw = env.get("choices", [{}])[0].get("message", {}).get("content", "")
+              if not isinstance(raw, str) or not raw.strip():
+                  return "critic returned empty response"
+              js = extract_json(raw)
+              if not js:
+                  return "critic returned no JSON object"
+              verdict = json.loads(js)
+              if not isinstance(verdict, dict) or not isinstance(verdict.get("pass"), bool):
+                  return "critic JSON missing boolean 'pass'"
+              try:
+                  conf = int(round(float(verdict.get("confidence", 0))))
+              except Exception:
+                  conf = 0
+              issues = [str(x).strip()[:200] for x in verdict.get("issues", []) if isinstance(x, str) and x.strip()] if isinstance(verdict.get("issues"), list) else []
+              if verdict["pass"] and conf >= 4 and len(issues) == 0:
+                  return None
+              if not issues:
+                  issues.append(f"critic confidence too low ({conf}/5)" if verdict["pass"] else "critic rejected riddle integrity")
+              return f"critic rejected ({conf}/5): " + "; ".join(issues[:4])
 
           api_key = clean_key(os.environ.get("OPENROUTER_API_KEY", ""))
           if not api_key:
@@ -475,8 +514,6 @@ jobs:
                       last_error = res
                       print(f"[{category}] Rejected attempt {attempt}: {res}", file=sys.stderr)
                       if attempt < MAX_ATTEMPTS_PER_SLOT:
-                          # Reset to a clean prompt with the specific correction so Nemotron
-                          # does not copy its own broken/incomplete previous draft.
                           messages = [
                               {"role": "system", "content": system_prompt},
                               {
@@ -492,8 +529,40 @@ jobs:
                           time.sleep(2)
                       continue
 
+                  # 2nd-pass critic/verifier gate (strictly free)
+                  time.sleep(2)
+                  try:
+                      critic_err = verify_with_critic(api_key, res)
+                  except urllib.error.HTTPError as e:
+                      critic_err = f"critic HTTP {e.code}"
+                      if e.code in (401, 403):
+                          sys.exit(1)
+                      time.sleep(6)
+                  except Exception as e:
+                      critic_err = f"critic error: {e}"
+
+                  if critic_err is not None:
+                      last_error = critic_err
+                      seen_norms.discard(norm(res["riddle"]))
+                      print(f"[{category}] Critic rejected attempt {attempt}: {critic_err}", file=sys.stderr)
+                      if attempt < MAX_ATTEMPTS_PER_SLOT:
+                          messages = [
+                              {"role": "system", "content": system_prompt},
+                              {
+                                  "role": "user",
+                                  "content": (
+                                      f"{user_prompt}\n\n"
+                                      f"IMPORTANT CORRECTION (fact-check critic rejected previous draft: {critic_err}): "
+                                      f"Write a completely different, factually airtight, strictly unambiguous {category} ({difficulty}) riddle. "
+                                      f"Verify every letter count, spelling reversal, logic step, physical property, and distractor BEFORE returning raw JSON."
+                                  ),
+                              },
+                          ]
+                          time.sleep(2)
+                      continue
+
                   slot_result = res
-                  print(f"[{category}/{difficulty}] Accepted on attempt {attempt}!")
+                  print(f"[{category}/{difficulty}] Accepted & critic-verified on attempt {attempt}!")
                   break
 
               if slot_result is None:

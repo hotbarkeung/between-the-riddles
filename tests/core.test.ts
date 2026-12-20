@@ -19,6 +19,30 @@ import {
   validateRiddleObject,
 } from '../src/lib/riddleSchema.ts';
 
+const PASS_CRITIC_JSON = {
+  factAndLogicCheck: 'All clues, mechanics, and physical details hold accurately.',
+  distractorCheck: 'Each wrong option fails at least one clue.',
+  categoryCheck: 'Matches category with no answer leak.',
+  pass: true,
+  confidence: 5,
+  issues: [],
+};
+
+function isCriticRequest(init?: RequestInit): boolean {
+  const body = init?.body ? String(init.body) : '';
+  return body.includes('puzzle fact-checker and logic critic');
+}
+
+function mockJsonReply(contentObj: unknown, model = 'nvidia/nemotron-3.5-lightning:free'): Response {
+  return new Response(
+    JSON.stringify({
+      model,
+      choices: [{ message: { content: JSON.stringify(contentObj) } }],
+    }),
+    { status: 200 }
+  );
+}
+
 const VALID_SAMPLE_JSON = {
   riddle: 'I turn once on a tiny brass hinge beside your winter sleeve.\nPress my spring clasp shut to hold two stubborn hems together.\nOpen my toothless jaw and the loose cloth slides free.',
   category: 'Everyday Objects',
@@ -132,9 +156,17 @@ test('health endpoint never leaks OPENROUTER_API_KEY', async () => {
   const res = handleRiddleHealthRequest({ OPENROUTER_API_KEY: secret });
   const text = await res.text();
   assert.equal(text.includes(secret), false);
-  const json = JSON.parse(text) as { configured: boolean; model: string; freeOnly: boolean };
+  const json = JSON.parse(text) as {
+    configured: boolean;
+    model: string;
+    verifierModel: string;
+    criticEnabled: boolean;
+    freeOnly: boolean;
+  };
   assert.equal(json.configured, true);
   assert.equal(json.model, 'nvidia/nemotron-3.5-lightning:free');
+  assert.equal(json.verifierModel, 'nvidia/nemotron-3.5-lightning:free');
+  assert.equal(json.criticEnabled, true);
   assert.equal(json.freeOnly, true);
 });
 
@@ -166,6 +198,9 @@ test('server retries with backoff on HTTP 429 and succeeds when capacity recover
       },
       rngFn: () => 0.4,
       fetchFn: async (_url, init) => {
+        if (isCriticRequest(init)) {
+          return mockJsonReply(PASS_CRITIC_JSON, 'nvidia/nemotron-3.5-lightning:free');
+        }
         calls += 1;
         const body = JSON.parse(String(init?.body)) as {
           model: string;
@@ -179,13 +214,7 @@ test('server retries with backoff on HTTP 429 and succeeds when capacity recover
             headers: { 'Retry-After': '1' },
           });
         }
-        return new Response(
-          JSON.stringify({
-            model: 'google/gemma-test:free',
-            choices: [{ message: { content: JSON.stringify(VALID_SAMPLE_JSON) } }],
-          }),
-          { status: 200 }
-        );
+        return mockJsonReply(VALID_SAMPLE_JSON, 'google/gemma-4-31b-it:free');
       },
     }
   );
@@ -229,7 +258,10 @@ test('server retries once on malformed JSON then succeeds with valid response', 
       env: { OPENROUTER_API_KEY: 'sk-or-fake-key' },
       sleepFn: async () => {},
       rngFn: () => 0.7,
-      fetchFn: async () => {
+      fetchFn: async (_url, init) => {
+        if (isCriticRequest(init)) {
+          return mockJsonReply(PASS_CRITIC_JSON);
+        }
         calls += 1;
         const content =
           calls === 1 ? 'Not JSON at all, sorry!' : JSON.stringify(VALID_SAMPLE_JSON);
@@ -291,32 +323,24 @@ test('server accepts wrapped/object-map 4-option payloads and still rejects 3-op
       env: { OPENROUTER_API_KEY: 'sk-or-fake-key' },
       sleepFn: async () => {},
       rngFn: () => 0.3,
-      fetchFn: async () =>
-        new Response(
-          JSON.stringify({
-            model: 'nvidia/nemotron-3.5-lightning:free',
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    riddles: [
-                      {
-                        ...VALID_SAMPLE_JSON,
-                        options: {
-                          A: 'A collar clip',
-                          B: 'A silk button',
-                          C: 'A cuff toggle',
-                          D: 'A belt slider',
-                        },
-                      },
-                    ],
-                  }),
-                },
+      fetchFn: async (_url, init) => {
+        if (isCriticRequest(init)) {
+          return mockJsonReply(PASS_CRITIC_JSON);
+        }
+        return mockJsonReply({
+          riddles: [
+            {
+              ...VALID_SAMPLE_JSON,
+              options: {
+                A: 'A collar clip',
+                B: 'A silk button',
+                C: 'A cuff toggle',
+                D: 'A belt slider',
               },
-            ],
-          }),
-          { status: 200 }
-        ),
+            },
+          ],
+        });
+      },
     }
   );
   assert.equal(wrappedResult.status, 200);
@@ -436,7 +460,10 @@ test('server retries once when first model reply is a textbook cliché and retur
       env: { OPENROUTER_API_KEY: 'sk-or-fake-key' },
       sleepFn: async () => {},
       rngFn: () => 0.4,
-      fetchFn: async () => {
+      fetchFn: async (_url, init) => {
+        if (isCriticRequest(init)) {
+          return mockJsonReply(PASS_CRITIC_JSON);
+        }
         calls += 1;
         const payload =
           calls === 1
@@ -455,13 +482,7 @@ test('server retries once when first model reply is a textbook cliché and retur
                 explanation: 'A novel has a spine without bones and pages you turn.',
               }
             : VALID_SAMPLE_JSON;
-        return new Response(
-          JSON.stringify({
-            model: 'nvidia/nemotron-3.5-lightning:free',
-            choices: [{ message: { content: JSON.stringify(payload) } }],
-          }),
-          { status: 200 }
-        );
+        return mockJsonReply(payload);
       },
     }
   );
@@ -471,5 +492,78 @@ test('server retries once when first model reply is a textbook cliché and retur
   assert.equal(res.body.ok, true);
   if (res.body.ok) {
     assert.equal(res.body.attempts, 2);
+    assert.equal(res.body.verified, true);
   }
+});
+
+test('2nd-pass critic rejects flawed riddle, retries, and passes verified replacement', async () => {
+  let genCalls = 0;
+  let criticCalls = 0;
+  const res = await generateRiddleFromOpenRouter(
+    { category: 'Wordplay', difficulty: 'medium', recentStems: [] },
+    {
+      env: {
+        OPENROUTER_API_KEY: 'sk-or-fake-key',
+        OPENROUTER_VERIFIER_MODEL: 'openai/gpt-4o', // paid override must be ignored
+      },
+      sleepFn: async () => {},
+      rngFn: () => 0.5,
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { model: string };
+        assert.equal(body.model, 'nvidia/nemotron-3.5-lightning:free');
+        if (isCriticRequest(init)) {
+          criticCalls += 1;
+          if (criticCalls === 1) {
+            return mockJsonReply({
+              factAndLogicCheck: 'STRAW has 5 letters, not 8.',
+              distractorCheck: 'WOLF reverses to FLOW, which is also a valid English word.',
+              categoryCheck: 'Wordplay reversal is broken.',
+              pass: false,
+              confidence: 5,
+              issues: ['Wrong letter count (5 vs 8)', 'Distractor WOLF also reverses into FLOW'],
+            });
+          }
+          return mockJsonReply(PASS_CRITIC_JSON);
+        }
+        genCalls += 1;
+        return mockJsonReply(VALID_SAMPLE_JSON);
+      },
+    }
+  );
+
+  assert.equal(genCalls, 2);
+  assert.equal(criticCalls, 2);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.ok, true);
+  if (res.body.ok) {
+    assert.equal(res.body.verified, true);
+    assert.equal(res.body.attempts, 2);
+  }
+});
+
+test('2nd-pass critic fails closed (502) when both attempts are rejected', async () => {
+  const res = await generateRiddleFromOpenRouter(
+    { category: 'Logic', difficulty: 'hard', recentStems: [] },
+    {
+      env: { OPENROUTER_API_KEY: 'sk-or-fake-key' },
+      sleepFn: async () => {},
+      rngFn: () => 0.5,
+      fetchFn: async (_url, init) => {
+        if (isCriticRequest(init)) {
+          return mockJsonReply({
+            factAndLogicCheck: 'Middle digits were not actually reversed.',
+            distractorCheck: 'Ambiguous.',
+            categoryCheck: 'Logic fails.',
+            pass: false,
+            confidence: 2,
+            issues: ['Constraint mismatch'],
+          });
+        }
+        return mockJsonReply(VALID_SAMPLE_JSON);
+      },
+    }
+  );
+
+  assert.equal(res.status, 502);
+  assert.equal(res.body.ok, false);
 });

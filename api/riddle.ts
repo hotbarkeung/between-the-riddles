@@ -34,6 +34,8 @@ type RiddleApiResponse =
       riddle: RawRiddle;
       model: string;
       attempts: number;
+      verified?: boolean;
+      verifierModel?: string;
     }
   | {
       ok: false;
@@ -60,6 +62,7 @@ type UpstreamFailure = {
 export interface EnvLike {
   OPENROUTER_API_KEY?: string;
   OPENROUTER_MODEL?: string;
+  OPENROUTER_VERIFIER_MODEL?: string;
 }
 
 export interface GeneratorDependencies {
@@ -879,6 +882,118 @@ function jsonResponse(
   });
 }
 
+const VERIFIER_SYSTEM_PROMPT = `You are a ruthless puzzle fact-checker and logic critic. Audit the candidate riddle JSON strictly for factual, mechanical, mathematical, spelling, and distractor flaws.
+
+Return ONLY one raw JSON object matching this exact schema (no markdown fences, no commentary):
+{
+  "factAndLogicCheck": "step-by-step verification of EVERY clue, letter count, reversal/anagram/drop, math constraint, and real-world physical property",
+  "distractorCheck": "check EACH wrong option against EVERY clue in the riddle; flag any wrong option that also fits or reverses into a real English word",
+  "categoryCheck": "confirm the riddle genuinely matches its stated category and neither the riddle nor hint leaks the answer",
+  "pass": true,
+  "confidence": 5,
+  "issues": []
+}
+
+Automatic FAIL criteria (set "pass": false and list every concrete flaw in "issues"):
+1. Wrong letter count, broken reversal/anagram/letter-drop, or a distractor that ALSO produces a valid English word under the same wordplay rule.
+2. Broken logic/sequence constraint (e.g., claiming something reverses or swaps while the correct option leaves it unchanged, or multiple solutions exist).
+3. Physically false or nonsensical description of an everyday object (e.g., claiming a keyboard has "spinning drum keys" or a coat rack has a "neck").
+4. More than one option fits all clues, or an explanation contradicts the riddle.
+5. Cliché textbook filler, vague abstract prose, or answer word leaked verbatim in riddle/hint.
+Be skeptical: only set "pass": true and "confidence" >= 4 if you are genuinely certain every single clue and distractor holds up cleanly.`;
+
+type CriticVerdict =
+  | { ok: true; pass: true; confidence: number; modelUsed: string }
+  | { ok: true; pass: false; confidence: number; issues: string[]; modelUsed: string }
+  | { ok: false; upstream: UpstreamFailure }
+  | { ok: false; reason: string };
+
+function parseCriticVerdict(rawText: string, modelUsed: string): CriticVerdict {
+  const jsonSlice = extractJsonObjectString(rawText);
+  if (!jsonSlice) {
+    return { ok: false, reason: 'Verifier output did not contain a valid JSON object.' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonSlice);
+  } catch {
+    return { ok: false, reason: 'Verifier output contained malformed JSON.' };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: 'Verifier root JSON must be an object.' };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.pass !== 'boolean') {
+    return { ok: false, reason: 'Verifier field "pass" must be a boolean.' };
+  }
+
+  const confidenceRaw = Number(obj.confidence);
+  const confidence = Number.isFinite(confidenceRaw) ? Math.max(1, Math.min(5, Math.round(confidenceRaw))) : 0;
+
+  const issues: string[] = [];
+  if (Array.isArray(obj.issues)) {
+    for (const item of obj.issues) {
+      if (typeof item === 'string' && item.trim()) {
+        issues.push(sanitizeSingleLine(item, 200));
+      }
+      if (issues.length >= 4) break;
+    }
+  }
+
+  if (obj.pass && confidence >= 4 && issues.length === 0) {
+    return { ok: true, pass: true, confidence, modelUsed };
+  }
+
+  if (issues.length === 0) {
+    issues.push(
+      obj.pass
+        ? `Verifier confidence too low (${confidence}/5) to accept unambiguously.`
+        : 'Verifier rejected factual, logical, or distractor integrity.'
+    );
+  }
+  return { ok: true, pass: false, confidence, issues, modelUsed };
+}
+
+async function verifyRiddleWithCritic(options: {
+  riddle: RawRiddle;
+  fetchFn: typeof fetch;
+  sleepFn: (ms: number) => Promise<void>;
+  rngFn: () => number;
+  apiKey: string;
+  model: string;
+  referer?: string;
+}): Promise<CriticVerdict> {
+  const messages: ChatMessage[] = [
+    { role: 'system', content: VERIFIER_SYSTEM_PROMPT },
+    {
+      role: 'user',
+      content: `Audit this candidate riddle strictly for flaws:\n${JSON.stringify(options.riddle, null, 2)}`,
+    },
+  ];
+
+  const upstream = await callOpenRouterAttempt({
+    fetchFn: options.fetchFn,
+    sleepFn: options.sleepFn,
+    rngFn: options.rngFn,
+    apiKey: options.apiKey,
+    model: options.model,
+    messages,
+    referer: options.referer,
+    temperature: 0.1,
+    maxTokens: 2048,
+  });
+
+  if (!upstream.ok) {
+    return { ok: false, upstream: upstream as UpstreamFailure };
+  }
+
+  const okUpstream = upstream as UpstreamSuccess;
+  return parseCriticVerdict(okUpstream.content, okUpstream.modelUsed);
+}
+
 async function callOpenRouterAttempt(options: {
   fetchFn: typeof fetch;
   sleepFn: (ms: number) => Promise<void>;
@@ -887,14 +1002,16 @@ async function callOpenRouterAttempt(options: {
   model: string;
   messages: ChatMessage[];
   referer?: string;
+  temperature?: number;
+  maxTokens?: number;
 }): Promise<UpstreamSuccess | UpstreamFailure> {
   let includeStrictJsonExtras = true;
 
   for (let capacityAttempt = 0; capacityAttempt <= MAX_CAPACITY_RETRIES; capacityAttempt += 1) {
     const requestBody: Record<string, unknown> = {
       model: options.model,
-      temperature: 0.85,
-      max_tokens: 4096,
+      temperature: options.temperature ?? 0.85,
+      max_tokens: options.maxTokens ?? 4096,
       messages: options.messages,
     };
 
@@ -1078,6 +1195,9 @@ export async function generateRiddleFromOpenRouter(
   const env = deps.env ?? process.env;
   const apiKey = normalizeOpenRouterKey(env.OPENROUTER_API_KEY);
   const model = resolveFreeModel(env.OPENROUTER_MODEL);
+  const verifierModel = env.OPENROUTER_VERIFIER_MODEL
+    ? resolveFreeModel(env.OPENROUTER_VERIFIER_MODEL)
+    : model;
   const fetchFn = deps.fetchFn ?? fetch;
   const sleepFn = deps.sleepFn ?? defaultSleep;
   const rngFn = deps.rngFn ?? Math.random;
@@ -1094,13 +1214,20 @@ export async function generateRiddleFromOpenRouter(
     };
   }
 
-  const messages: ChatMessage[] = [
-    { role: 'system', content: SYSTEM_PROMPT },
-    { role: 'user', content: buildUserPrompt(payload) },
-  ];
-
+  const baseUserPrompt = buildUserPrompt(payload);
   let lastValidationReason = 'Invalid model JSON response.';
+
   for (let formatAttempt = 0; formatAttempt < 2; formatAttempt += 1) {
+    const attemptUserPrompt =
+      formatAttempt === 0
+        ? baseUserPrompt
+        : `${baseUserPrompt}\n\nIMPORTANT CORRECTION (previous draft rejected: ${lastValidationReason}): Write a completely fresh, factually accurate, strictly unambiguous riddle with 4 mutually exclusive, equal-length options and all required fields populated. Return ONLY raw JSON.`;
+
+    const messages: ChatMessage[] = [
+      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'user', content: attemptUserPrompt },
+    ];
+
     const upstream = await callOpenRouterAttempt({
       fetchFn,
       sleepFn,
@@ -1133,18 +1260,7 @@ export async function generateRiddleFromOpenRouter(
       console.warn(
         `[openrouter] Model output failed validation on attempt ${formatAttempt + 1}: ${invalid.reason}`
       );
-      if (formatAttempt === 0) {
-        messages.push({
-          role: 'assistant',
-          content: okUpstream.content.slice(0, 1200),
-        });
-        messages.push({
-          role: 'user',
-          content: `Your previous reply was invalid (${invalid.reason}). Respond ONLY with a single raw JSON object matching the exact schema with 4 distinct options (A, B, C, D), valid correctOptionId, difficulty (easy|medium|hard), riddle, category, hint, and explanation.`,
-        });
-        continue;
-      }
-      break;
+      continue;
     }
 
     const validResult = validation as ValidationSuccess;
@@ -1155,15 +1271,6 @@ export async function generateRiddleFromOpenRouter(
     ) {
       lastValidationReason = 'Model repeated a recent riddle stem.';
       console.warn('[openrouter] Model repeated a recent riddle stem; retrying once.');
-      messages.push({
-        role: 'assistant',
-        content: okUpstream.content.slice(0, 1200),
-      });
-      messages.push({
-        role: 'user',
-        content:
-          'That riddle duplicates one in the recent list. Generate a completely different original riddle with a new answer and return ONLY the raw JSON object.',
-      });
       continue;
     }
 
@@ -1176,20 +1283,51 @@ export async function generateRiddleFromOpenRouter(
       console.warn(
         `[openrouter] Quality gate rejected attempt ${formatAttempt + 1} (hard=${String(qFail.hard)}): ${qFail.reason}`
       );
-      if (formatAttempt === 0) {
-        messages.push({
-          role: 'assistant',
-          content: okUpstream.content.slice(0, 1200),
-        });
-        messages.push({
-          role: 'user',
-          content: `Rejected: ${qFail.reason} Write a completely different, fresh, strictly unambiguous riddle in the requested category with 4 mutually exclusive, equal-length options. Return ONLY the raw JSON object.`,
-        });
+      if (formatAttempt === 0 || qFail.hard) {
         continue;
       }
-      if (qFail.hard) {
-        break;
+    }
+
+    // 2nd-pass free critic/verifier checks factual, math, spelling, and distractor exclusivity
+    const critic = await verifyRiddleWithCritic({
+      riddle: validResult.riddle,
+      fetchFn,
+      sleepFn,
+      rngFn,
+      apiKey,
+      model: verifierModel,
+      referer,
+    });
+
+    if (!critic.ok) {
+      if ('upstream' in critic) {
+        const cFail = critic.upstream;
+        return {
+          status: cFail.status,
+          body: {
+            ok: false,
+            code: cFail.code,
+            error: cFail.message,
+            retryable: cFail.retryable,
+            retryAfterMs: cFail.retryAfterMs,
+          },
+        };
       }
+      const cErr = critic as { ok: false; reason: string };
+      lastValidationReason = cErr.reason;
+      console.warn(`[openrouter] Verifier output invalid on attempt ${formatAttempt + 1}: ${cErr.reason}`);
+      continue;
+    }
+
+    const criticOk = critic as
+      | { ok: true; pass: true; confidence: number; modelUsed: string }
+      | { ok: true; pass: false; confidence: number; issues: string[]; modelUsed: string };
+
+    if (!criticOk.pass) {
+      const failCritic = criticOk as { ok: true; pass: false; confidence: number; issues: string[]; modelUsed: string };
+      lastValidationReason = `Critic rejected (${failCritic.confidence}/5): ${failCritic.issues.join('; ')}`;
+      console.warn(`[openrouter] ${lastValidationReason}`);
+      continue;
     }
 
     const shuffled = shuffleRiddleOptions(validResult.riddle, rngFn);
@@ -1200,6 +1338,8 @@ export async function generateRiddleFromOpenRouter(
         riddle: shuffled,
         model: okUpstream.modelUsed,
         attempts: formatAttempt + 1,
+        verified: true,
+        verifierModel: criticOk.modelUsed,
       },
     };
   }
@@ -1209,7 +1349,7 @@ export async function generateRiddleFromOpenRouter(
     body: {
       ok: false,
       code: 'INVALID_MODEL_OUTPUT',
-      error: `Model output could not be validated (${lastValidationReason}). Serving a curated riddle.`,
+      error: `Model output could not be verified (${lastValidationReason}). Serving a curated riddle.`,
       retryable: true,
     },
   };
@@ -1218,11 +1358,16 @@ export async function generateRiddleFromOpenRouter(
 export function handleRiddleHealthRequest(env: EnvLike = process.env): Response {
   const configured = Boolean(normalizeOpenRouterKey(env.OPENROUTER_API_KEY));
   const model = resolveFreeModel(env.OPENROUTER_MODEL);
+  const verifierModel = env.OPENROUTER_VERIFIER_MODEL
+    ? resolveFreeModel(env.OPENROUTER_VERIFIER_MODEL)
+    : model;
   return new Response(
     JSON.stringify({
       ok: true,
       configured,
       model,
+      verifierModel,
+      criticEnabled: true,
       freeOnly: true,
     }),
     {
