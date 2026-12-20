@@ -2,5 +2,110 @@
   "date": "2026-12-20",
   "issueNumber": 1,
   "model": "nvidia/nemotron-3.5-lightning:free",
-  "riddles": []
+  "riddles": [
+    {
+      "riddle": "Nine letters stand, \nthen vanish one by one. \nA single slip uncovers them all.",
+      "category": "Wordplay",
+      "difficulty": "easy",
+      "hint": "Think of a word that disappears letter-by-letter.",
+      "options": [
+        {
+          "id": "A",
+          "text": "A chain of islands"
+        },
+        {
+          "id": "B",
+          "text": "A fading photograph"
+        },
+        {
+          "id": "C",
+          "text": "A numbered countdown"
+        },
+        {
+          "id": "D",
+          "text": "A rolling avalanche"
+        }
+      ],
+      "correctOptionId": "C",
+      "explanation": "A countdown counts down; each removal reveals the next number, and stopping at zero uncovers nothing."
+    },
+    {
+      "riddle": "Four items sit, \nordered by size or fate. \nSwap the first and last; \nthe middle two reverse place.",
+      "category": "Logic",
+      "difficulty": "medium",
+      "hint": "A line of four distinct objects where endpoints exchange positions.",
+      "options": [
+        {
+          "id": "A",
+          "text": "A row of differently sized books"
+        },
+        {
+          "id": "B",
+          "text": "Four seats at a dinner table"
+        },
+        {
+          "id": "C",
+          "text": "A playlist of four songs"
+        },
+        {
+          "id": "D",
+          "text": "The fingers on a hand"
+        }
+      ],
+      "correctOptionId": "A",
+      "explanation": "If you have four books lined up by size and swap the biggest with the smallest, the original largest becomes smallest and vice versa, while the middle two switch relative order."
+    },
+    {
+      "riddle": "A polished stone rests, \nwater drips beside it. \nThe drips speed up as the stone grows warm.",
+      "category": "Everyday Objects",
+      "difficulty": "hard",
+      "hint": "Evaporation rates change with surface temperature.",
+      "options": [
+        {
+          "id": "A",
+          "text": "A melting ice cube"
+        },
+        {
+          "id": "B",
+          "text": "A wet sponge on a table"
+        },
+        {
+          "id": "C",
+          "text": "A warm rock in the sun"
+        },
+        {
+          "id": "D",
+          "text": "A frost-covered leaf"
+        }
+      ],
+      "correctOptionId": "C",
+      "explanation": "A warm rock heats the dripping water, increasing its evaporation rate and making the drips appear faster."
+    },
+    {
+      "riddle": "A quiet room fills, \nthen fades without a sound. \nOpen the door; \nall escape in a rush.",
+      "category": "Lateral Thinking",
+      "difficulty": "medium",
+      "hint": "Consider something contained within walls that leaves instantly when opened.",
+      "options": [
+        {
+          "id": "A",
+          "text": "A bubble of air"
+        },
+        {
+          "id": "B",
+          "text": "A crowd of people"
+        },
+        {
+          "id": "C",
+          "text": "The smell of perfume"
+        },
+        {
+          "id": "D",
+          "text": "Steam from a kettle"
+        }
+      ],
+      "correctOptionId": "D",
+      "explanation": "Steam from a kettle fills the space around it; opening the lid releases it instantly in a rush, while the other options either don't fill a room or don't escape en masse upon opening."
+    }
+  ]
 }
