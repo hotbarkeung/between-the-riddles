@@ -372,10 +372,11 @@ export const BottomSheets: React.FC<BottomSheetsProps> = ({
                 your vote, view the simulated solo poll bars, and reveal the explanation.
               </p>
               <p>
-                <strong>3. Strictly Free AI:</strong> Live riddles route through the server at{' '}
-                <code>/api/riddle</code> using <code>nvidia/nemotron-3.5-lightning:free</code> with
-                no paid fallbacks, plus a daily auto-updated deck and 16 bundled riddles if quota
-                limits (HTTP 429) hit.
+                <strong>3. Strictly Free AI:</strong> Live riddles generate via{' '}
+                <code>nvidia/nemotron-3-ultra-550b-a55b:free</code> and are verified by{' '}
+                <code>prime-intellect/intellect-4:free</code> (with <code>z-ai/glm-5.3:free</code>{' '}
+                backup) on <code>/api/riddle</code> — zero paid fallbacks, plus a daily deck and 16
+                bundled riddles.
               </p>
             </div>
 

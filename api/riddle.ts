@@ -84,7 +84,9 @@ interface ChatMessage {
 }
 
 export const OPENROUTER_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
-export const DEFAULT_FREE_MODEL = 'nvidia/nemotron-3.5-lightning:free';
+export const DEFAULT_FREE_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b:free';
+export const DEFAULT_VERIFIER_MODEL = 'prime-intellect/intellect-4:free';
+export const FALLBACK_VERIFIER_MODEL = 'z-ai/glm-5.3:free';
 
 const OPTION_IDS: readonly OptionId[] = ['A', 'B', 'C', 'D'];
 const VALID_DIFFICULTIES = new Set<string>(['easy', 'medium', 'hard']);
@@ -721,19 +723,20 @@ export function normalizeOpenRouterKey(raw?: string): string {
 
 /**
  * Strictly enforces zero-cost OpenRouter routing. Paid models are rejected
- * and fall back to "nvidia/nemotron-3.5-lightning:free".
+ * and fall back to the provided free default model.
  */
-export function resolveFreeModel(override?: string): string {
+export function resolveFreeModel(
+  override?: string,
+  fallback: string = DEFAULT_FREE_MODEL
+): string {
   const cleaned = override ? override.trim() : '';
-  if (!cleaned) return DEFAULT_FREE_MODEL;
+  if (!cleaned) return fallback;
   if (cleaned === 'openrouter/free') return 'openrouter/free';
   if (/^[a-z0-9._-]+\/[a-z0-9._-]+:free$/i.test(cleaned)) {
     return cleaned;
   }
-  console.warn(
-    `[openrouter] Ignoring non-free OPENROUTER_MODEL override; enforcing ${DEFAULT_FREE_MODEL}.`
-  );
-  return DEFAULT_FREE_MODEL;
+  console.warn(`[openrouter] Ignoring non-free model override; enforcing ${fallback}.`);
+  return fallback;
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -964,6 +967,7 @@ async function verifyRiddleWithCritic(options: {
   rngFn: () => number;
   apiKey: string;
   model: string;
+  fallbackModel?: string;
   referer?: string;
 }): Promise<CriticVerdict> {
   const messages: ChatMessage[] = [
@@ -974,24 +978,63 @@ async function verifyRiddleWithCritic(options: {
     },
   ];
 
-  const upstream = await callOpenRouterAttempt({
-    fetchFn: options.fetchFn,
-    sleepFn: options.sleepFn,
-    rngFn: options.rngFn,
-    apiKey: options.apiKey,
-    model: options.model,
-    messages,
-    referer: options.referer,
-    temperature: 0.1,
-    maxTokens: 2048,
-  });
+  const candidates =
+    options.fallbackModel && options.fallbackModel !== options.model
+      ? [options.model, options.fallbackModel]
+      : [options.model];
 
-  if (!upstream.ok) {
-    return { ok: false, upstream: upstream as UpstreamFailure };
+  let lastUpstreamFailure: UpstreamFailure | null = null;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidateModel = candidates[i];
+    const upstream = await callOpenRouterAttempt({
+      fetchFn: options.fetchFn,
+      sleepFn: options.sleepFn,
+      rngFn: options.rngFn,
+      apiKey: options.apiKey,
+      model: candidateModel,
+      messages,
+      referer: options.referer,
+      temperature: 0.1,
+      maxTokens: 3072,
+      isVerifier: true,
+    });
+
+    if (!upstream.ok) {
+      const fail = upstream as UpstreamFailure;
+      lastUpstreamFailure = fail;
+      const shouldTryBackup =
+        i + 1 < candidates.length &&
+        (fail.status === 429 || fail.status >= 500 || fail.code === 'TIMEOUT');
+      if (shouldTryBackup) {
+        console.warn(
+          `[openrouter] Verifier ${candidateModel} returned ${fail.code}; trying free backup ${candidates[i + 1]}.`
+        );
+        continue;
+      }
+      return { ok: false, upstream: fail };
+    }
+
+    const okUpstream = upstream as UpstreamSuccess;
+    const verdict = parseCriticVerdict(okUpstream.content, okUpstream.modelUsed);
+    if (!verdict.ok && i + 1 < candidates.length) {
+      console.warn(
+        `[openrouter] Verifier ${candidateModel} returned unreadable JSON; trying free backup ${candidates[i + 1]}.`
+      );
+      continue;
+    }
+    return verdict;
   }
 
-  const okUpstream = upstream as UpstreamSuccess;
-  return parseCriticVerdict(okUpstream.content, okUpstream.modelUsed);
+  return {
+    ok: false,
+    upstream: lastUpstreamFailure ?? {
+      ok: false,
+      status: 502,
+      code: 'UPSTREAM_ERROR',
+      message: 'Free verifier models are temporarily unavailable.',
+      retryable: true,
+    },
+  };
 }
 
 async function callOpenRouterAttempt(options: {
@@ -1004,8 +1047,15 @@ async function callOpenRouterAttempt(options: {
   referer?: string;
   temperature?: number;
   maxTokens?: number;
+  isVerifier?: boolean;
 }): Promise<UpstreamSuccess | UpstreamFailure> {
   let includeStrictJsonExtras = true;
+  const lowerModel = options.model.toLowerCase();
+  const supportsResponseFormat = !(
+    lowerModel.includes('nemotron-3-ultra') ||
+    lowerModel.includes('nemotron-3.5-lightning') ||
+    lowerModel.includes('nemotron-3-nano-omni')
+  );
 
   for (let capacityAttempt = 0; capacityAttempt <= MAX_CAPACITY_RETRIES; capacityAttempt += 1) {
     const requestBody: Record<string, unknown> = {
@@ -1016,12 +1066,19 @@ async function callOpenRouterAttempt(options: {
     };
 
     if (includeStrictJsonExtras) {
-      requestBody.response_format = { type: 'json_object' };
+      if (supportsResponseFormat) {
+        requestBody.response_format = { type: 'json_object' };
+      }
       requestBody.plugins = [{ id: 'response-healing' }];
-      // Disable reasoning on Nvidia Nemotron so it outputs JSON directly (~8s)
-      // instead of exhausting max_tokens on internal thinking tokens.
-      if (options.model.toLowerCase().includes('nemotron')) {
+      // Disable reasoning on Nemotron generators so they emit direct JSON cleanly;
+      // use low reasoning effort on verifier models (Intellect-4 / GLM-5.3) for fast accurate checks.
+      if (lowerModel.includes('nemotron')) {
         requestBody.reasoning = { enabled: false };
+      } else if (
+        options.isVerifier &&
+        (lowerModel.includes('intellect-4') || lowerModel.includes('glm'))
+      ) {
+        requestBody.reasoning = { effort: 'low' };
       }
     }
 
@@ -1194,10 +1251,11 @@ export async function generateRiddleFromOpenRouter(
 ): Promise<{ status: number; body: RiddleApiResponse }> {
   const env = deps.env ?? process.env;
   const apiKey = normalizeOpenRouterKey(env.OPENROUTER_API_KEY);
-  const model = resolveFreeModel(env.OPENROUTER_MODEL);
-  const verifierModel = env.OPENROUTER_VERIFIER_MODEL
-    ? resolveFreeModel(env.OPENROUTER_VERIFIER_MODEL)
-    : model;
+  const model = resolveFreeModel(env.OPENROUTER_MODEL, DEFAULT_FREE_MODEL);
+  const verifierModel = resolveFreeModel(
+    env.OPENROUTER_VERIFIER_MODEL,
+    DEFAULT_VERIFIER_MODEL
+  );
   const fetchFn = deps.fetchFn ?? fetch;
   const sleepFn = deps.sleepFn ?? defaultSleep;
   const rngFn = deps.rngFn ?? Math.random;
@@ -1296,6 +1354,8 @@ export async function generateRiddleFromOpenRouter(
       rngFn,
       apiKey,
       model: verifierModel,
+      fallbackModel:
+        verifierModel === DEFAULT_VERIFIER_MODEL ? FALLBACK_VERIFIER_MODEL : undefined,
       referer,
     });
 
@@ -1357,16 +1417,19 @@ export async function generateRiddleFromOpenRouter(
 
 export function handleRiddleHealthRequest(env: EnvLike = process.env): Response {
   const configured = Boolean(normalizeOpenRouterKey(env.OPENROUTER_API_KEY));
-  const model = resolveFreeModel(env.OPENROUTER_MODEL);
-  const verifierModel = env.OPENROUTER_VERIFIER_MODEL
-    ? resolveFreeModel(env.OPENROUTER_VERIFIER_MODEL)
-    : model;
+  const model = resolveFreeModel(env.OPENROUTER_MODEL, DEFAULT_FREE_MODEL);
+  const verifierModel = resolveFreeModel(
+    env.OPENROUTER_VERIFIER_MODEL,
+    DEFAULT_VERIFIER_MODEL
+  );
   return new Response(
     JSON.stringify({
       ok: true,
       configured,
       model,
       verifierModel,
+      verifierFallbackModel:
+        verifierModel === DEFAULT_VERIFIER_MODEL ? FALLBACK_VERIFIER_MODEL : null,
       criticEnabled: true,
       freeOnly: true,
     }),

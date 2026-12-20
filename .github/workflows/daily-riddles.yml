@@ -42,7 +42,8 @@ jobs:
           import urllib.request
 
           ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-          MODEL = "nvidia/nemotron-3.5-lightning:free"
+          MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+          VERIFIER_MODELS = ["prime-intellect/intellect-4:free", "z-ai/glm-5.3:free"]
           REQUIRED_CATEGORIES = ["Wordplay", "Logic", "Everyday Objects", "Lateral Thinking"]
           VALID_DIFFICULTIES = {"easy", "medium", "hard"}
           OPTION_IDS = ["A", "B", "C", "D"]
@@ -300,28 +301,54 @@ jobs:
                   "explanation": explanation[:420],
               }
 
-          def call_openrouter(api_key: str, messages: list, temperature: float = 0.85, max_tokens: int = 4096):
+          def call_openrouter(api_key: str, model: str, messages: list, temperature: float = 0.85, max_tokens: int = 4096, is_verifier: bool = False):
+              lower_model = model.lower()
+              supports_rf = not (
+                  "nemotron-3-ultra" in lower_model
+                  or "nemotron-3.5-lightning" in lower_model
+                  or "nemotron-3-nano-omni" in lower_model
+              )
               payload = {
-                  "model": MODEL,
+                  "model": model,
                   "plugins": [{"id": "response-healing"}],
-                  "response_format": {"type": "json_object"},
-                  "reasoning": {"enabled": False},
                   "temperature": temperature,
                   "max_tokens": max_tokens,
                   "messages": messages,
               }
-              req = urllib.request.Request(
-                  ENDPOINT,
-                  data=json.dumps(payload).encode("utf-8"),
-                  headers={
-                      "Authorization": f"Bearer {api_key}",
-                      "Content-Type": "application/json",
-                      "X-Title": "Between the Riddles",
-                  },
-                  method="POST",
-              )
-              with urllib.request.urlopen(req, timeout=120) as resp:
-                  return json.loads(resp.read().decode("utf-8"))
+              if supports_rf:
+                  payload["response_format"] = {"type": "json_object"}
+              if "nemotron" in lower_model:
+                  payload["reasoning"] = {"enabled": False}
+              elif is_verifier and ("intellect-4" in lower_model or "glm" in lower_model):
+                  payload["reasoning"] = {"effort": "low"}
+
+              def send(body_dict):
+                  req = urllib.request.Request(
+                      ENDPOINT,
+                      data=json.dumps(body_dict).encode("utf-8"),
+                      headers={
+                          "Authorization": f"Bearer {api_key}",
+                          "Content-Type": "application/json",
+                          "X-Title": "Between the Riddles",
+                      },
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(req, timeout=150) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+
+              try:
+                  return send(payload)
+              except urllib.error.HTTPError as e:
+                  err_body = e.read().decode("utf-8", errors="ignore")
+                  if e.code in (400, 422) and re.search(r"response_format|plugins|reasoning|unsupported|unrecognized", err_body, re.I):
+                      stripped = {
+                          "model": model,
+                          "temperature": temperature,
+                          "max_tokens": max_tokens,
+                          "messages": messages,
+                      }
+                      return send(stripped)
+                  raise
 
           VERIFIER_SYSTEM_PROMPT = (
               "You are a ruthless puzzle fact-checker and logic critic. Audit the candidate riddle JSON strictly "
@@ -341,26 +368,48 @@ jobs:
                   {"role": "system", "content": VERIFIER_SYSTEM_PROMPT},
                   {"role": "user", "content": "Audit this candidate riddle strictly for flaws:\n" + json.dumps(riddle_obj, indent=2)},
               ]
-              env = call_openrouter(api_key, critic_messages, temperature=0.1, max_tokens=2048)
-              raw = env.get("choices", [{}])[0].get("message", {}).get("content", "")
-              if not isinstance(raw, str) or not raw.strip():
-                  return "critic returned empty response"
-              js = extract_json(raw)
-              if not js:
-                  return "critic returned no JSON object"
-              verdict = json.loads(js)
-              if not isinstance(verdict, dict) or not isinstance(verdict.get("pass"), bool):
-                  return "critic JSON missing boolean 'pass'"
-              try:
-                  conf = int(round(float(verdict.get("confidence", 0))))
-              except Exception:
-                  conf = 0
-              issues = [str(x).strip()[:200] for x in verdict.get("issues", []) if isinstance(x, str) and x.strip()] if isinstance(verdict.get("issues"), list) else []
-              if verdict["pass"] and conf >= 4 and len(issues) == 0:
-                  return None
-              if not issues:
-                  issues.append(f"critic confidence too low ({conf}/5)" if verdict["pass"] else "critic rejected riddle integrity")
-              return f"critic rejected ({conf}/5): " + "; ".join(issues[:4])
+              last_err = "verifier unavailable"
+              for v_model in VERIFIER_MODELS:
+                  try:
+                      env = call_openrouter(api_key, v_model, critic_messages, temperature=0.1, max_tokens=3072, is_verifier=True)
+                  except urllib.error.HTTPError as e:
+                      if e.code in (401, 403):
+                          raise
+                      last_err = f"critic {v_model} HTTP {e.code}"
+                      print(f"[critic] {last_err}; trying next free verifier...", file=sys.stderr)
+                      time.sleep(2)
+                      continue
+                  except Exception as e:
+                      last_err = f"critic {v_model} error: {e}"
+                      continue
+
+                  raw = env.get("choices", [{}])[0].get("message", {}).get("content", "")
+                  if not isinstance(raw, str) or not raw.strip():
+                      last_err = f"critic {v_model} returned empty response"
+                      continue
+                  js = extract_json(raw)
+                  if not js:
+                      last_err = f"critic {v_model} returned no JSON object"
+                      continue
+                  try:
+                      verdict = json.loads(js)
+                  except json.JSONDecodeError:
+                      last_err = f"critic {v_model} returned malformed JSON"
+                      continue
+                  if not isinstance(verdict, dict) or not isinstance(verdict.get("pass"), bool):
+                      last_err = f"critic {v_model} JSON missing boolean 'pass'"
+                      continue
+                  try:
+                      conf = int(round(float(verdict.get("confidence", 0))))
+                  except Exception:
+                      conf = 0
+                  issues = [str(x).strip()[:200] for x in verdict.get("issues", []) if isinstance(x, str) and x.strip()] if isinstance(verdict.get("issues"), list) else []
+                  if verdict["pass"] and conf >= 4 and len(issues) == 0:
+                      return (None, env.get("model") or v_model)
+                  if not issues:
+                      issues.append(f"critic confidence too low ({conf}/5)" if verdict["pass"] else "critic rejected riddle integrity")
+                  return (f"critic ({v_model}) rejected ({conf}/5): " + "; ".join(issues[:4]), v_model)
+              return (last_err, None)
 
           api_key = clean_key(os.environ.get("OPENROUTER_API_KEY", ""))
           if not api_key:
@@ -469,7 +518,7 @@ jobs:
               for attempt in range(1, MAX_ATTEMPTS_PER_SLOT + 1):
                   print(f"[{category}/{difficulty}] Attempt {attempt}/{MAX_ATTEMPTS_PER_SLOT}...")
                   try:
-                      envelope = call_openrouter(api_key, messages)
+                      envelope = call_openrouter(api_key, MODEL, messages)
                   except urllib.error.HTTPError as e:
                       body = e.read().decode("utf-8", errors="ignore")
                       last_error = f"HTTP {e.code}: {body[:200]}"
@@ -529,17 +578,17 @@ jobs:
                           time.sleep(2)
                       continue
 
-                  # 2nd-pass critic/verifier gate (strictly free)
+                  # 2nd-pass critic/verifier gate (strictly free; Intellect-4 -> GLM-5.3 backup)
                   time.sleep(2)
                   try:
-                      critic_err = verify_with_critic(api_key, res)
+                      critic_err, critic_model_used = verify_with_critic(api_key, res)
                   except urllib.error.HTTPError as e:
-                      critic_err = f"critic HTTP {e.code}"
+                      critic_err, critic_model_used = f"critic HTTP {e.code}", None
                       if e.code in (401, 403):
                           sys.exit(1)
                       time.sleep(6)
                   except Exception as e:
-                      critic_err = f"critic error: {e}"
+                      critic_err, critic_model_used = f"critic error: {e}", None
 
                   if critic_err is not None:
                       last_error = critic_err
@@ -562,7 +611,7 @@ jobs:
                       continue
 
                   slot_result = res
-                  print(f"[{category}/{difficulty}] Accepted & critic-verified on attempt {attempt}!")
+                  print(f"[{category}/{difficulty}] Accepted & verified by {critic_model_used} on attempt {attempt}!")
                   break
 
               if slot_result is None:
@@ -591,6 +640,7 @@ jobs:
               "date": today,
               "issueNumber": next_num,
               "model": MODEL,
+              "verifierModels": VERIFIER_MODELS,
               "riddles": merged,
           }
           with open("public/daily-riddles.json", "w", encoding="utf-8") as f:

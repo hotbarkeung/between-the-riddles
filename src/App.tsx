@@ -421,7 +421,7 @@ export const App: React.FC = () => {
   }, [loadFreshRiddle, persistQueueSnapshot, schedulePrefetch]);
 
   const handleRetryLive = useCallback(() => {
-    showToast('Retrying Nvidia free model…');
+    showToast('Retrying Nemotron Ultra…');
     void loadFreshRiddle(filtersRef.current, { bypassCache: true, forceRetry: true });
   }, [loadFreshRiddle, showToast]);
 
