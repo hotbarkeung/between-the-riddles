@@ -47,7 +47,7 @@ jobs:
           VALID_DIFFICULTIES = {"easy", "medium", "hard"}
           OPTION_IDS = ["A", "B", "C", "D"]
           SLOT_GAP_SECONDS = 3
-          MAX_ATTEMPTS_PER_SLOT = 3
+          MAX_ATTEMPTS_PER_SLOT = 4
 
           CATEGORY_GUIDES = {
               "Wordplay": (
@@ -208,7 +208,7 @@ jobs:
               if difficulty not in VALID_DIFFICULTIES:
                   return f"invalid difficulty '{difficulty}'"
               if len(explanation) < 12:
-                  return "explanation too short"
+                  return f"explanation missing or too short (len={len(explanation)}, keys={list(item.keys())})"
               if strict_balance and len(hint) < 12:
                   return "hint missing or too short"
 
@@ -475,11 +475,21 @@ jobs:
                       last_error = res
                       print(f"[{category}] Rejected attempt {attempt}: {res}", file=sys.stderr)
                       if attempt < MAX_ATTEMPTS_PER_SLOT:
-                          messages.append({"role": "assistant", "content": raw_content[:1200]})
-                          messages.append({
-                              "role": "user",
-                              "content": f"Rejected: {res}. Write a completely different, fresh, strictly unambiguous {category} ({difficulty}) riddle with 4 mutually exclusive, equal-length options. Return ONLY raw JSON.",
-                          })
+                          # Reset to a clean prompt with the specific correction so Nemotron
+                          # does not copy its own broken/incomplete previous draft.
+                          messages = [
+                              {"role": "system", "content": system_prompt},
+                              {
+                                  "role": "user",
+                                  "content": (
+                                      f"{user_prompt}\n\n"
+                                      f"IMPORTANT CORRECTION (previous draft rejected: {res}): "
+                                      f"Write a completely fresh {category} ({difficulty}) riddle with all required fields populated, "
+                                      f"including a full 1-2 sentence 'explanation' (>= 30 chars), subtle 'hint', and 4 mutually exclusive options."
+                                  ),
+                              },
+                          ]
+                          time.sleep(2)
                       continue
 
                   slot_result = res
