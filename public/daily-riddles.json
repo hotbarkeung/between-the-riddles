@@ -2,5 +2,110 @@
   "date": "2026-12-20",
   "issueNumber": 1,
   "model": "nvidia/nemotron-3.5-lightning:free",
-  "riddles": []
+  "riddles": [
+    {
+      "riddle": "I have a head but no body, a tail but no dog. I flip for decisions but never get soggy.",
+      "category": "Logic",
+      "difficulty": "medium",
+      "hint": "It makes a choice, but has no skin in the game.",
+      "options": [
+        {
+          "id": "A",
+          "text": "A coin"
+        },
+        {
+          "id": "B",
+          "text": "A die"
+        },
+        {
+          "id": "C",
+          "text": "A card"
+        },
+        {
+          "id": "D",
+          "text": "A button"
+        }
+      ],
+      "correctOptionId": "A",
+      "explanation": "A coin has a 'head' and 'tail' and is the quintessential tool for flipping decisions, whereas a die has multiple sides and a card is held."
+    },
+    {
+      "riddle": "I have a neck but no head, I'm often wooden, I hold things up but never speak. What am I?",
+      "category": "Everyday Objects",
+      "difficulty": "hard",
+      "hint": "Furniture terminology can be deceiving; look at the joints.",
+      "options": [
+        {
+          "id": "A",
+          "text": "A chair"
+        },
+        {
+          "id": "B",
+          "text": "A coat rack"
+        },
+        {
+          "id": "C",
+          "text": "A lamp stand"
+        },
+        {
+          "id": "D",
+          "text": "A wardrobe"
+        }
+      ],
+      "correctOptionId": "B",
+      "explanation": "A coat rack typically has a 'neck' (the hook) and legs, functioning to hold objects (coats), unlike a chair which is sat upon or a wardrobe which is enclosed."
+    },
+    {
+      "riddle": "I have a spine but no bones, a story told in sheets, I'm read from start to finish but never speak.",
+      "category": "Wordplay",
+      "difficulty": "easy",
+      "hint": "It's a repository of tales, not a living being.",
+      "options": [
+        {
+          "id": "A",
+          "text": "A novel"
+        },
+        {
+          "id": "B",
+          "text": "A biography"
+        },
+        {
+          "id": "C",
+          "text": "A dictionary"
+        },
+        {
+          "id": "D",
+          "text": "A comic book"
+        }
+      ],
+      "correctOptionId": "A",
+      "explanation": "A novel is a long narrative publication with a 'spine' at the binding, distinct from the other options which are either thematic or format-specific."
+    },
+    {
+      "riddle": "I have cities, but no houses. I have mountains, but no trees. I have water, but no fish. What am I?",
+      "category": "Lateral Thinking",
+      "difficulty": "medium",
+      "hint": "It's a representation of the world, not the world itself.",
+      "options": [
+        {
+          "id": "A",
+          "text": "An atlas"
+        },
+        {
+          "id": "B",
+          "text": "A globe"
+        },
+        {
+          "id": "C",
+          "text": "A map"
+        },
+        {
+          "id": "D",
+          "text": "A satellite image"
+        }
+      ],
+      "correctOptionId": "B",
+      "explanation": "A globe is a three-dimensional spherical representation of Earth, satisfying the 'cities' and 'mountains' clues in a generalized way, whereas a map is typically flat and a satellite image is a specific technical capture."
+    }
+  ]
 }
