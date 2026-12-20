@@ -7,7 +7,7 @@ import {
   handleRiddlePostRequest,
   normalizeOpenRouterKey,
   resolveFreeModel,
-} from '../server/openrouterRiddle.ts';
+} from '../api/riddle.ts';
 import { FALLBACK_RIDDLES } from '../src/data/fallbackRiddles.ts';
 import { computePollStats, generateSimulatedBaseVotes } from '../src/lib/pollMath.ts';
 import { pickFallbackRiddle } from '../src/lib/riddleClient.ts';

@@ -5,7 +5,7 @@ import tailwindcss from '@tailwindcss/vite';
 import {
   handleRiddleHealthRequest,
   handleRiddlePostRequest,
-} from './server/openrouterRiddle.ts';
+} from './api/riddle.ts';
 
 function readNodeBody(req: IncomingMessage, maxBytes = 24_576): Promise<string> {
   return new Promise((resolve, reject) => {
