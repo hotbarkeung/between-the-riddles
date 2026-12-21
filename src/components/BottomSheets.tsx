@@ -398,8 +398,8 @@ export const BottomSheets: React.FC<BottomSheetsProps> = ({
                 60 curated riddles plus a daily auto-generated deck. Tap <strong>Live AI</strong>{' '}
                 anytime to generate & verify a fresh riddle via free OpenRouter models (
                 <code>z-ai/glm-5.3:free</code>, <code>google/gemma-4-26b-a4b-it:free</code>,{' '}
-                <code>google/gemma-4-31b-it:free</code>, <code>recursive/flint-v1.1:free</code>,{' '}
-                <code>openrouter/free</code>) — zero paid fallbacks.
+                <code>google/gemma-4-31b-it:free</code>, <code>openrouter/free</code>) — zero paid
+                fallbacks.
               </p>
             </div>
 

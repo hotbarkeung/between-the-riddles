@@ -47,7 +47,6 @@ jobs:
               "z-ai/glm-5.3:free",
               "google/gemma-4-26b-a4b-it:free",
               "google/gemma-4-31b-it:free",
-              "recursive/flint-v1.1:free",
               "openrouter/free",
           ]
           VERIFIER_MODELS = [
@@ -655,7 +654,9 @@ jobs:
 
                   raw_content = envelope.get("choices", [{}])[0].get("message", {}).get("content", "")
                   if not isinstance(raw_content, str) or not raw_content.strip():
-                      last_error = "Empty model response"
+                      last_error = f"{used_gen_model} returned empty response"
+                      print(f"[{category}] {last_error}; rotating to next free generator...", file=sys.stderr)
+                      active_gen_idx += 1
                       continue
 
                   js = extract_json(raw_content)

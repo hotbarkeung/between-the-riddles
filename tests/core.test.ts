@@ -202,7 +202,7 @@ test('normalizeOpenRouterKey and resolveFreeModel enforce strictly free routing'
   assert.equal(SECONDARY_VERIFIER_MODEL, 'google/gemma-4-31b-it:free');
   assert.equal(FALLBACK_GENERATOR_MODELS.includes('google/gemma-4-26b-a4b-it:free'), true);
   assert.equal(FALLBACK_GENERATOR_MODELS.includes('google/gemma-4-31b-it:free'), true);
-  assert.equal(FALLBACK_GENERATOR_MODELS.includes('recursive/flint-v1.1:free'), true);
+  assert.equal(FALLBACK_GENERATOR_MODELS.includes('recursive/flint-v1.1:free'), false);
   assert.equal(FALLBACK_GENERATOR_MODELS.includes('nvidia/nemotron-3.5-lightning:free'), false);
   assert.equal(resolveFreeModel(undefined), 'z-ai/glm-5.3:free');
   assert.equal(resolveFreeModel('openrouter/free'), 'openrouter/free');
@@ -301,8 +301,8 @@ test('server returns RATE_LIMITED after exhausting all free generators', async (
     }
   );
 
-  // 4 models with 0 retries + final model with 2 retries = 7 calls
-  assert.equal(calls, 7);
+  // 3 models with 0 retries + final model with 2 retries = 6 calls
+  assert.equal(calls, 6);
   assert.equal(result.status, 429);
   assert.equal(result.body.ok, false);
   if (!result.body.ok) {

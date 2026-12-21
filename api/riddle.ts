@@ -88,7 +88,6 @@ export const DEFAULT_FREE_MODEL = 'z-ai/glm-5.3:free';
 export const FALLBACK_GENERATOR_MODELS: readonly string[] = [
   'google/gemma-4-26b-a4b-it:free',
   'google/gemma-4-31b-it:free',
-  'recursive/flint-v1.1:free',
   'openrouter/free',
 ];
 export const DEFAULT_VERIFIER_MODEL = 'z-ai/glm-5.3:free';
