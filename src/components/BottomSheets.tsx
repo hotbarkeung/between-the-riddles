@@ -296,7 +296,10 @@ export const BottomSheets: React.FC<BottomSheetsProps> = ({
                   Instant Verified Deck
                 </span>
                 <span>
-                  {deckTotal} unique riddles ready ({dailyCount} daily + 60 curated)
+                  {deckTotal} unique riddles ready
+                  {dailyCount > 0
+                    ? ` (${dailyCount} daily + ${Math.max(0, deckTotal - dailyCount)} curated)`
+                    : ' (curated library)'}
                 </span>
               </div>
               <button
