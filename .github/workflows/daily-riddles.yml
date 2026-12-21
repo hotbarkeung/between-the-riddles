@@ -593,6 +593,8 @@ jobs:
                   if time.monotonic() >= RUN_DEADLINE:
                       last_error = "7-min run budget reached"
                       break
+                  if active_gen_idx >= len(GENERATOR_MODELS):
+                      active_gen_idx = 0
                   envelope = None
                   used_gen_model = GENERATOR_MODELS[active_gen_idx]
                   daily_cap_hit = False
