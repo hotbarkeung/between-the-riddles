@@ -1072,7 +1072,7 @@ async function callOpenRouterAttempt(options: {
     const requestBody: Record<string, unknown> = {
       model: options.model,
       temperature: options.temperature ?? 0.85,
-      max_tokens: options.maxTokens ?? 4096,
+      max_tokens: options.maxTokens ?? 2048,
       messages: options.messages,
     };
 
@@ -1084,8 +1084,10 @@ async function callOpenRouterAttempt(options: {
       if (lowerModel.includes('nemotron')) {
         requestBody.reasoning = { enabled: false };
       } else if (
-        options.isVerifier &&
-        (lowerModel.includes('intellect-4') || lowerModel.includes('glm'))
+        lowerModel.includes('intellect-4') ||
+        lowerModel.includes('glm') ||
+        lowerModel.includes('gemma-4') ||
+        lowerModel.includes('flint')
       ) {
         requestBody.reasoning = { effort: 'low' };
       }
