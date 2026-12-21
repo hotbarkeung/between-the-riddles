@@ -45,14 +45,15 @@ jobs:
           ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
           GENERATOR_MODELS = [
               "z-ai/glm-5.3:free",
+              "google/gemma-4-26b-a4b-it:free",
               "google/gemma-4-31b-it:free",
-              "nvidia/nemotron-3.5-lightning:free",
-              "nvidia/nemotron-3-ultra-550b-a55b:free",
+              "recursive/flint-v1.1:free",
               "openrouter/free",
           ]
           VERIFIER_MODELS = [
               "z-ai/glm-5.3:free",
               "prime-intellect/intellect-4:free",
+              "google/gemma-4-26b-a4b-it:free",
               "google/gemma-4-31b-it:free",
               "nvidia/nemotron-3.5-lightning:free",
               "openrouter/free",
@@ -60,8 +61,10 @@ jobs:
           REQUIRED_CATEGORIES = ["Wordplay", "Logic", "Everyday Objects", "Lateral Thinking"]
           VALID_DIFFICULTIES = {"easy", "medium", "hard"}
           OPTION_IDS = ["A", "B", "C", "D"]
-          SLOT_GAP_SECONDS = 3
-          MAX_ATTEMPTS_PER_SLOT = 4
+          SLOT_GAP_SECONDS = 2
+          MAX_ATTEMPTS_PER_SLOT = 3
+          CALL_TIMEOUT_SECONDS = 60
+          MAX_RETRY_AFTER_WAIT_SECONDS = 12
 
           CATEGORY_GUIDES = {
               "Wordplay": (
@@ -109,7 +112,7 @@ jobs:
               "postage stamp", "envelope", "comb", "needle", "hole", "tomorrow",
               "silence", "breath", "darkness", "mirror", "egg", "sponge", "footsteps",
               "secret", "promise", "river", "wind", "fire", "keyboard", "coffin",
-              "glove", "age", "bed", "coat rack", "stapler", "desk stapler",
+              "glove", "age", "bed", "coat rack",
           }
 
           AMBIGUITY_CLUSTERS = [
@@ -314,6 +317,17 @@ jobs:
                   "explanation": explanation[:420],
               }
 
+          def parse_retry_after_seconds(header_val: str):
+              if not header_val:
+                  return None
+              try:
+                  secs = float(header_val.strip())
+                  if secs >= 0:
+                      return min(MAX_RETRY_AFTER_WAIT_SECONDS, max(1, int(round(secs)) + 1))
+              except ValueError:
+                  pass
+              return None
+
           def call_openrouter(api_key: str, model: str, messages: list, temperature: float = 0.85, max_tokens: int = 4096, is_verifier: bool = False):
               lower_model = model.lower()
               supports_rf = not (
@@ -346,7 +360,7 @@ jobs:
                       },
                       method="POST",
                   )
-                  with urllib.request.urlopen(req, timeout=150) as resp:
+                  with urllib.request.urlopen(req, timeout=CALL_TIMEOUT_SECONDS) as resp:
                       return json.loads(resp.read().decode("utf-8"))
 
               try:
@@ -385,24 +399,34 @@ jobs:
               ordered_verifiers = [m for m in VERIFIER_MODELS if m != generator_model_used] + [m for m in VERIFIER_MODELS if m == generator_model_used]
               last_err = "verifier unavailable"
               for v_model in ordered_verifiers:
-                  try:
-                      env = call_openrouter(api_key, v_model, critic_messages, temperature=0.1, max_tokens=3072, is_verifier=True)
-                  except urllib.error.HTTPError as e:
-                      if e.code in (401, 403):
-                          raise
-                      err_body = e.read().decode("utf-8", errors="ignore")
-                      rl_rem = e.headers.get("X-RateLimit-Remaining", "")
-                      rl_lim = e.headers.get("X-RateLimit-Limit", "")
-                      retry_after = e.headers.get("Retry-After", "")
-                      last_err = f"critic {v_model} HTTP {e.code} (rem={rl_rem}/{rl_lim} ra={retry_after}) {err_body[:160]}"
-                      print(f"[critic] {last_err}; trying next free verifier...", file=sys.stderr)
-                      if e.code == 429 and (re.search(r"per-day|daily", err_body, re.I) or (rl_rem == "0" and rl_lim != "")):
-                          last_err = f"OpenRouter daily free quota exhausted ({rl_rem}/{rl_lim} remaining, resets 00:00 UTC)"
+                  env = None
+                  for v_retry in range(2):
+                      try:
+                          env = call_openrouter(api_key, v_model, critic_messages, temperature=0.1, max_tokens=3072, is_verifier=True)
                           break
-                      time.sleep(2)
-                      continue
-                  except Exception as e:
-                      last_err = f"critic {v_model} error: {e}"
+                      except urllib.error.HTTPError as e:
+                          if e.code in (401, 403):
+                              raise
+                          err_body = e.read().decode("utf-8", errors="ignore")
+                          rl_rem = e.headers.get("X-RateLimit-Remaining", "")
+                          rl_lim = e.headers.get("X-RateLimit-Limit", "")
+                          retry_after = e.headers.get("Retry-After", "")
+                          last_err = f"critic {v_model} HTTP {e.code} (rem={rl_rem}/{rl_lim} ra={retry_after}) {err_body[:160]}"
+                          if e.code == 429 and (re.search(r"per-day|daily", err_body, re.I) or (rl_rem == "0" and rl_lim != "")):
+                              last_err = f"OpenRouter daily free quota exhausted ({rl_rem}/{rl_lim} remaining, resets 00:00 UTC)"
+                              return (last_err, None)
+                          wait_s = parse_retry_after_seconds(retry_after)
+                          if e.code == 429 and v_retry == 0 and wait_s is not None and wait_s <= 10:
+                              print(f"[critic] {v_model} asked for Retry-After={retry_after}s; sleeping {wait_s}s and retrying once...", file=sys.stderr)
+                              time.sleep(wait_s)
+                              continue
+                          print(f"[critic] {last_err}; trying next free verifier...", file=sys.stderr)
+                          time.sleep(1)
+                          break
+                      except Exception as e:
+                          last_err = f"critic {v_model} error: {e}"
+                          break
+                  if env is None:
                       continue
 
                   raw = env.get("choices", [{}])[0].get("message", {}).get("content", "")
@@ -504,7 +528,7 @@ jobs:
               "(1) NEVER use 'I have X, but no Y' / 'yet no Y' / 'what has X but no Y' formulas. "
               "(2) NEVER use textbook riddles or classic answers: map, atlas, globe, coin, book, novel, clock, watch, piano, "
               "towel, echo, shadow, candle, stamp, envelope, comb, needle, hole, tomorrow, silence, breath, darkness, mirror, "
-              "egg, sponge, footsteps, secret, promise, river, wind, fire, keyboard, coffin, glove, age, bed, coat rack, stapler. "
+              "egg, sponge, footsteps, secret, promise, river, wind, fire, keyboard, coffin, glove, age, bed, coat rack. "
               "(3) NEVER put synonyms, subtypes, or overlapping items in the same option list "
               "(e.g., never pair map+globe/atlas, novel+biography/comic book, clock+watch). "
               "(4) NEVER leak the answer word verbatim in the riddle or hint. "
@@ -520,6 +544,8 @@ jobs:
           for slot_idx, (category, difficulty) in enumerate(zip(REQUIRED_CATEGORIES, difficulty_rotation)):
               if slot_idx > 0:
                   time.sleep(SLOT_GAP_SECONDS)
+              # Reset to top healthy generator for each new slot so a brief 429 on slot 1 doesn't downgrade slots 2-4
+              active_gen_idx = 0
 
               stems_snapshot = dedup_history + [g["riddle"].replace("\n", " ").strip() for g in generated]
               stems_block = "\n".join(f"- {s}" for s in stems_snapshot[:24]) if stems_snapshot else "(none yet)"
@@ -562,6 +588,7 @@ jobs:
                   used_gen_model = GENERATOR_MODELS[active_gen_idx]
                   daily_cap_hit = False
 
+                  same_model_retried = False
                   while active_gen_idx < len(GENERATOR_MODELS):
                       cand_model = GENERATOR_MODELS[active_gen_idx]
                       print(f"[{category}/{difficulty}] Attempt {attempt}/{MAX_ATTEMPTS_PER_SLOT} via {cand_model}...")
@@ -582,27 +609,35 @@ jobs:
                               last_error = f"OpenRouter daily free quota exhausted ({rl_rem}/{rl_lim} remaining, resets 00:00 UTC)"
                               daily_cap_hit = True
                               break
+                          wait_s = parse_retry_after_seconds(retry_after)
+                          if e.code == 429 and not same_model_retried and wait_s is not None and wait_s <= 10:
+                              same_model_retried = True
+                              print(f"[{category}] {cand_model} returned Retry-After={retry_after}s; sleeping {wait_s}s and retrying once...", file=sys.stderr)
+                              time.sleep(wait_s)
+                              continue
                           if e.code in (429, 502, 503, 504):
                               print(f"[{category}] Rotating past unhealthy/busy free model {cand_model}...", file=sys.stderr)
                               active_gen_idx += 1
-                              time.sleep(2)
+                              same_model_retried = False
+                              time.sleep(1)
                               continue
                           break
                       except Exception as e:
                           last_error = f"{cand_model} network error: {e}"
                           print(last_error, file=sys.stderr)
                           active_gen_idx += 1
-                          time.sleep(2)
+                          same_model_retried = False
+                          time.sleep(1)
                           continue
 
                   if daily_cap_hit:
-                      print(f"::error::OpenRouter daily free quota reached ({last_error}). Leaving public/daily-riddles.json untouched.", file=sys.stderr)
-                      sys.exit(1)
+                      print(f"::warning::OpenRouter daily free quota reached ({last_error}). Saving any verified slots completed so far.", file=sys.stderr)
+                      break
                   if envelope is None:
                       # Reset to index 0 only if we still have retries left after a brief pause
                       if attempt < MAX_ATTEMPTS_PER_SLOT:
                           active_gen_idx = 0
-                          time.sleep(attempt * 6)
+                          time.sleep(attempt * 4)
                       continue
 
                   raw_content = envelope.get("choices", [{}])[0].get("message", {}).get("content", "")
@@ -689,12 +724,19 @@ jobs:
 
               if slot_result is None:
                   print(
-                      f"::error::Slot {category} failed after {MAX_ATTEMPTS_PER_SLOT} attempts ({last_error}). Leaving public/daily-riddles.json untouched.",
+                      f"::warning::Skipping slot {category} after {MAX_ATTEMPTS_PER_SLOT} attempts ({last_error}). Keeping other verified slots.",
                       file=sys.stderr,
                   )
-                  sys.exit(1)
+                  continue
 
               generated.append(slot_result)
+
+          if not generated:
+              print(
+                  "::error::Zero verified riddles succeeded across all 4 slots. Leaving public/daily-riddles.json untouched.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
 
           merged = []
           seen_keys = set()
@@ -706,7 +748,7 @@ jobs:
                   continue
               seen_keys.add(k)
               merged.append(entry)
-              if len(merged) >= 28:
+              if len(merged) >= 60:
                   break
 
           out = {
@@ -720,7 +762,7 @@ jobs:
           with open("public/daily-riddles.json", "w", encoding="utf-8") as f:
               json.dump(out, f, indent=2, ensure_ascii=False)
               f.write("\n")
-          print(f"Successfully generated 4 focused single-riddle slots for {today} (Issue #{next_num}).")
+          print(f"Successfully saved {len(generated)}/4 verified single-riddle slot(s) for {today} (Issue #{next_num}); deck now holds {len(merged)} riddles.")
           PY
 
       - name: Commit and push if public/daily-riddles.json changed
@@ -734,4 +776,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add public/daily-riddles.json
           git commit -m "chore(daily): update daily-riddles.json for $(date -u +%Y-%m-%d)"
-          git push
+          git pull --rebase origin main
+          git push origin main

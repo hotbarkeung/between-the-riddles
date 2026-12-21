@@ -24,11 +24,13 @@ export const TopBar: React.FC<TopBarProps> = ({
   const sourceLabel =
     source === 'live'
       ? 'Live AI'
-      : source === 'cache'
-        ? 'Cached AI'
-        : source === 'fallback'
-          ? 'Bundled Deck'
-          : 'Loading…';
+      : source === 'daily'
+        ? 'Daily Deck'
+        : source === 'cache'
+          ? 'Cached AI'
+          : source === 'fallback'
+            ? 'Curated Deck'
+            : 'Loading…';
 
   return (
     <header className="shrink-0 pb-2.5 editorial-hairline-b">

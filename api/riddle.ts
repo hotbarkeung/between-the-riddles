@@ -86,9 +86,9 @@ interface ChatMessage {
 export const OPENROUTER_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
 export const DEFAULT_FREE_MODEL = 'z-ai/glm-5.3:free';
 export const FALLBACK_GENERATOR_MODELS: readonly string[] = [
+  'google/gemma-4-26b-a4b-it:free',
   'google/gemma-4-31b-it:free',
-  'nvidia/nemotron-3.5-lightning:free',
-  'nvidia/nemotron-3-ultra-550b-a55b:free',
+  'recursive/flint-v1.1:free',
   'openrouter/free',
 ];
 export const DEFAULT_VERIFIER_MODEL = 'z-ai/glm-5.3:free';
@@ -106,7 +106,7 @@ const ALLOWED_CATEGORIES = new Set<string>([
 ]);
 const ALLOWED_DIFFICULTIES = new Set<string>(['any', 'easy', 'medium', 'hard']);
 
-const REQUEST_TIMEOUT_MS = 25_000;
+const REQUEST_TIMEOUT_MS = 18_000;
 const MAX_CAPACITY_RETRIES = 2; // Up to 3 HTTP attempts on 429/5xx
 const MAX_RETRY_AFTER_MS = 4_000;
 const MAX_REQUEST_BODY_BYTES = 16_384;
@@ -230,8 +230,6 @@ const BANNED_CLASSIC_ANSWERS = new Set<string>([
   'age',
   'bed',
   'coat rack',
-  'stapler',
-  'desk stapler', // style reference example
 ]);
 
 const AMBIGUITY_CLUSTERS: readonly (readonly string[])[] = [
@@ -1489,9 +1487,12 @@ export function handleRiddleHealthRequest(env: EnvLike = process.env): Response 
       model,
       generatorFallbacks: FALLBACK_GENERATOR_MODELS,
       verifierModel,
-      verifierFallbacks: [FALLBACK_VERIFIER_MODEL, SECONDARY_VERIFIER_MODEL].filter(
-        (m) => m !== verifierModel
-      ),
+      verifierFallbacks: [
+        FALLBACK_VERIFIER_MODEL,
+        SECONDARY_VERIFIER_MODEL,
+        'nvidia/nemotron-3.5-lightning:free',
+        'openrouter/free',
+      ].filter((m) => m !== verifierModel),
       criticEnabled: true,
       freeOnly: true,
     }),

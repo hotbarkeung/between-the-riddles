@@ -15,7 +15,7 @@ import {
 } from '../api/riddle.ts';
 import { FALLBACK_RIDDLES } from '../src/data/fallbackRiddles.ts';
 import { computePollStats, generateSimulatedBaseVotes } from '../src/lib/pollMath.ts';
-import { pickFallbackRiddle } from '../src/lib/riddleClient.ts';
+import { buildMergedCuratedDeck, pickFallbackRiddle } from '../src/lib/riddleClient.ts';
 import {
   isDuplicateStem,
   parseAndValidateRiddlePayload,
@@ -62,9 +62,9 @@ const VALID_SAMPLE_JSON = {
   explanation: 'A hinged spring collar clip holds hems firmly with a toothless jaw, whereas buttons, toggles, and sliders lack a spring hinge.',
 };
 
-test('all 16 bundled fallback riddles pass strict schema validation & category coverage', () => {
-  assert.equal(FALLBACK_RIDDLES.length, 16);
-  const categories = new Set<string>();
+test('all 60 curated fallback riddles pass strict schema, quality, and category balance checks', () => {
+  assert.equal(FALLBACK_RIDDLES.length, 60);
+  const categoryCounts = new Map<string, number>();
   const difficulties = new Set<string>();
   const seenStems: string[] = [];
 
@@ -73,19 +73,68 @@ test('all 16 bundled fallback riddles pass strict schema validation & category c
     assert.equal(res.ok, true, `Fallback riddle failed validation: ${!res.ok ? res.reason : ''}`);
     if (res.ok) {
       assert.equal(isDuplicateStem(res.riddle.riddle, seenStems), false, 'Duplicate fallback stem detected');
+      const quality = checkRiddleQuality(res.riddle, { strictBalance: true });
+      assert.equal(
+        quality.ok,
+        true,
+        `Fallback riddle failed quality check (${res.riddle.category}: "${res.riddle.riddle.slice(0, 40)}"): ${!quality.ok ? quality.reason : ''}`
+      );
       seenStems.push(res.riddle.riddle);
-      categories.add(res.riddle.category);
+      categoryCounts.set(res.riddle.category, (categoryCounts.get(res.riddle.category) ?? 0) + 1);
       difficulties.add(res.riddle.difficulty);
     }
   }
 
-  assert.deepEqual([...categories].sort(), [
+  assert.deepEqual([...categoryCounts.keys()].sort(), [
     'Everyday Objects',
     'Lateral Thinking',
     'Logic',
     'Wordplay',
   ]);
+  for (const [cat, count] of categoryCounts.entries()) {
+    assert.equal(count, 15, `Expected 15 curated riddles in ${cat}, got ${count}`);
+  }
   assert.deepEqual([...difficulties].sort(), ['easy', 'hard', 'medium']);
+});
+
+test('buildMergedCuratedDeck deduplicates overlapping daily stems and same-category Everyday Objects answers', () => {
+  const dailySample = [
+    FALLBACK_RIDDLES[1], // drawer duplicate
+    {
+      riddle: 'Two rows of metal teeth lock together when a pull tab climbs upward.',
+      category: 'Everyday Objects',
+      difficulty: 'easy' as const,
+      hint: 'Check the front of a winter coat.',
+      options: [
+        { id: 'A' as const, text: 'Velcro' },
+        { id: 'B' as const, text: 'Zipper' },
+        { id: 'C' as const, text: 'Buckle' },
+        { id: 'D' as const, text: 'Shoelace' },
+      ],
+      correctOptionId: 'B' as const,
+      explanation: 'A zipper locks opposing teeth with a moving pull tab.',
+    },
+    {
+      riddle: 'A fresh brass key turns twice inside a garden gate bolt.',
+      category: 'Everyday Objects',
+      difficulty: 'easy' as const,
+      hint: 'Used when locking a backyard fence.',
+      options: [
+        { id: 'A' as const, text: 'A gate latch' },
+        { id: 'B' as const, text: 'A rain gauge' },
+        { id: 'C' as const, text: 'A wind chime' },
+        { id: 'D' as const, text: 'A hose reel' },
+      ],
+      correctOptionId: 'A' as const,
+      explanation: 'A keyed gate latch secures a garden gate with a brass cylinder.',
+    },
+  ];
+
+  const merged = buildMergedCuratedDeck(dailySample, FALLBACK_RIDDLES);
+  // 60 curated - 1 duplicate drawer stem - 1 duplicate Zipper Everyday Objects = 58 + 3 daily = 61
+  assert.equal(merged.length, 61);
+  assert.equal(merged[0]?.source, 'daily');
+  assert.equal(merged.filter((m) => m.source === 'daily').length, 3);
 });
 
 test('parseAndValidateRiddlePayload strips markdown code fences and surrounding prose', () => {
@@ -151,8 +200,10 @@ test('normalizeOpenRouterKey and resolveFreeModel enforce strictly free routing'
   assert.equal(DEFAULT_VERIFIER_MODEL, 'z-ai/glm-5.3:free');
   assert.equal(FALLBACK_VERIFIER_MODEL, 'prime-intellect/intellect-4:free');
   assert.equal(SECONDARY_VERIFIER_MODEL, 'google/gemma-4-31b-it:free');
+  assert.equal(FALLBACK_GENERATOR_MODELS.includes('google/gemma-4-26b-a4b-it:free'), true);
   assert.equal(FALLBACK_GENERATOR_MODELS.includes('google/gemma-4-31b-it:free'), true);
-  assert.equal(FALLBACK_GENERATOR_MODELS.includes('nvidia/nemotron-3.5-lightning:free'), true);
+  assert.equal(FALLBACK_GENERATOR_MODELS.includes('recursive/flint-v1.1:free'), true);
+  assert.equal(FALLBACK_GENERATOR_MODELS.includes('nvidia/nemotron-3.5-lightning:free'), false);
   assert.equal(resolveFreeModel(undefined), 'z-ai/glm-5.3:free');
   assert.equal(resolveFreeModel('openrouter/free'), 'openrouter/free');
   assert.equal(resolveFreeModel('nvidia/nemotron-3-ultra-550b-a55b:free'), 'nvidia/nemotron-3-ultra-550b-a55b:free');
@@ -178,6 +229,7 @@ test('health endpoint never leaks OPENROUTER_API_KEY', async () => {
   assert.equal(json.model, 'z-ai/glm-5.3:free');
   assert.equal(json.verifierModel, 'z-ai/glm-5.3:free');
   assert.equal(json.verifierFallbacks.includes('prime-intellect/intellect-4:free'), true);
+  assert.equal(json.verifierFallbacks.includes('nvidia/nemotron-3.5-lightning:free'), true);
   assert.equal(json.generatorFallbacks.includes('openrouter/free'), true);
   assert.equal(json.criticEnabled, true);
   assert.equal(json.freeOnly, true);
@@ -224,11 +276,11 @@ test('server rotates to healthy free generator fallback on HTTP 429', async () =
     }
   );
 
-  assert.deepEqual(modelsTried, ['z-ai/glm-5.3:free', 'google/gemma-4-31b-it:free']);
+  assert.deepEqual(modelsTried, ['z-ai/glm-5.3:free', 'google/gemma-4-26b-a4b-it:free']);
   assert.equal(result.status, 200);
   assert.equal(result.body.ok, true);
   if (result.body.ok) {
-    assert.equal(result.body.model, 'google/gemma-4-31b-it:free');
+    assert.equal(result.body.model, 'google/gemma-4-26b-a4b-it:free');
   }
 });
 

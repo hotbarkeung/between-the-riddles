@@ -5,15 +5,16 @@ import type { FallbackNotice, OptionId, RiddleItem, VoteRecord } from '../types.
 interface RiddlePollCardProps {
   riddle: RiddleItem | null;
   isLoading: boolean;
+  isGeneratingLive: boolean;
   hintOpen: boolean;
   vote: VoteRecord | null;
   fallbackNotice: FallbackNotice | null;
-  queueCount: number;
-  isPrefetching: boolean;
+  deckTotal: number;
   onToggleHint: () => void;
   onVote: (optionId: OptionId) => void;
   onNext: () => void;
-  onRetryLive: () => void;
+  onGenerateLive: () => void;
+  onCancelLive: () => void;
   onOpenSummary?: () => void;
   showBatchPrompt?: boolean;
   isReviewing?: boolean;
@@ -22,15 +23,16 @@ interface RiddlePollCardProps {
 export const RiddlePollCard: React.FC<RiddlePollCardProps> = ({
   riddle,
   isLoading,
+  isGeneratingLive,
   hintOpen,
   vote,
   fallbackNotice,
-  queueCount,
-  isPrefetching,
+  deckTotal,
   onToggleHint,
   onVote,
   onNext,
-  onRetryLive,
+  onGenerateLive,
+  onCancelLive,
   onOpenSummary,
   showBatchPrompt,
   isReviewing,
@@ -125,8 +127,25 @@ export const RiddlePollCard: React.FC<RiddlePollCardProps> = ({
         </div>
 
         <p className="mt-4 text-xs font-tabular text-center text-[var(--muted)]">
-          Drafting a fresh riddle and balancing four choices…
+          {isGeneratingLive
+            ? 'Generating & fact-checking a fresh free-AI riddle…'
+            : 'Preparing your next riddle…'}
         </p>
+
+        {isGeneratingLive && (
+          <button
+            type="button"
+            onClick={onCancelLive}
+            className="mt-3 min-h-[44px] w-full rounded-lg text-xs font-tabular font-semibold transition-colors active:scale-[0.99]"
+            style={{
+              backgroundColor: 'var(--surface-subtle)',
+              border: 'var(--border-width) solid var(--border)',
+              color: 'var(--ink)',
+            }}
+          >
+            Use Instant Curated Riddle Instead
+          </button>
+        )}
       </section>
     );
   }
@@ -199,7 +218,7 @@ export const RiddlePollCard: React.FC<RiddlePollCardProps> = ({
         className="flex-1 min-h-0 overflow-y-auto overscroll-contain pr-0.5"
         style={{ scrollbarWidth: 'thin' }}
       >
-        {/* Quiet Non-Blocking 429 / Fallback Notice */}
+        {/* Quiet Non-Blocking Live AI Notice */}
         {fallbackNotice && (
           <div
             role="status"
@@ -213,11 +232,11 @@ export const RiddlePollCard: React.FC<RiddlePollCardProps> = ({
             <span className="min-w-0">{fallbackNotice.message}</span>
             <button
               type="button"
-              onClick={onRetryLive}
+              onClick={onGenerateLive}
               className="shrink-0 px-2 py-1 rounded text-[10px] font-tabular font-semibold uppercase tracking-wider underline underline-offset-2"
               style={{ color: 'var(--nudge)' }}
             >
-              Retry
+              Retry AI
             </button>
           </div>
         )}
@@ -470,22 +489,46 @@ export const RiddlePollCard: React.FC<RiddlePollCardProps> = ({
             )}
           </div>
 
-          <div className="flex items-center justify-between text-[10px] font-tabular text-[var(--muted)]">
-            <span>
+          <div className="flex items-center justify-between gap-2 text-[10px] font-tabular text-[var(--muted)]">
+            <span className="truncate">
               {riddle.source === 'live' && riddle.model
-                ? `Generated via ${riddle.model}`
-                : riddle.source === 'cache'
-                  ? 'Served from session cache'
-                  : 'Curated fallback deck'}
+                ? `Live AI · ${riddle.model}`
+                : riddle.source === 'daily'
+                  ? 'Daily verified deck · instant'
+                  : riddle.source === 'cache'
+                    ? 'Cached AI · instant'
+                    : `Curated deck (${deckTotal} ready) · instant`}
             </span>
-            <span>
-              {queueCount > 0
-                ? `${queueCount} queued ready`
-                : isPrefetching
-                  ? 'Pre-fetching next…'
-                  : 'Ready'}
-            </span>
+            {!isReviewing && (
+              <button
+                type="button"
+                onClick={onGenerateLive}
+                className="shrink-0 px-2 py-1 rounded font-semibold underline underline-offset-2 transition-colors hover:opacity-80"
+                style={{ color: 'var(--ink)' }}
+              >
+                New Live AI
+              </button>
+            )}
           </div>
+        </div>
+      )}
+
+      {/* Subtle pre-vote instant footer so users can also trigger optional Live AI on demand */}
+      {!hasVoted && !isReviewing && (
+        <div className="shrink-0 mt-2.5 pt-2 editorial-hairline-t flex items-center justify-between gap-2 text-[10px] font-tabular text-[var(--muted)]">
+          <span>{deckTotal} instant riddles · zero wait</span>
+          <button
+            type="button"
+            onClick={onGenerateLive}
+            className="shrink-0 px-2 py-1 rounded font-semibold transition-colors active:scale-[0.99]"
+            style={{
+              backgroundColor: 'var(--surface-subtle)',
+              border: 'var(--border-width) solid var(--border)',
+              color: 'var(--ink)',
+            }}
+          >
+            Live AI ↻
+          </button>
         </div>
       )}
     </section>

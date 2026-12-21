@@ -5,6 +5,7 @@ import { RiddlePollCard } from './components/RiddlePollCard.tsx';
 import { ShareCard } from './components/ShareCard.tsx';
 import { TopBar, type ActiveSheet } from './components/TopBar.tsx';
 import {
+  getCuratedDeckStats,
   loadDailyRiddlesDeck,
   pickFallbackRiddle,
   requestLiveRiddle,
@@ -13,7 +14,6 @@ import {
   appendHistoryEntry,
   buildFilterKey,
   clearSessionCache,
-  getCooldownState,
   getHistory,
   getRecentStems,
   getSessionQueueCache,
@@ -38,19 +38,35 @@ import type {
   VoteRecord,
 } from './types.ts';
 
-const PREFETCH_TARGET = 2;
-const PREFETCH_MIN_GAP_MS = 2800;
+function readInitialRiddle(initialFilters: RiddleFilters): RiddleItem {
+  const targetKey = buildFilterKey(initialFilters);
+  const cached = getSessionQueueCache();
+  if (cached.filterKey === targetKey && cached.current) {
+    return {
+      ...cached.current,
+      source:
+        cached.current.source === 'fallback' || cached.current.source === 'daily'
+          ? cached.current.source
+          : 'cache',
+    };
+  }
+  const instant = pickFallbackRiddle(initialFilters, getRecentStems());
+  recordRecentStem(instant.riddle);
+  saveSessionQueueCache({ filterKey: targetKey, current: instant, queue: [] });
+  return instant;
+}
 
 export const App: React.FC = () => {
   const [filters, setFilters] = useState<RiddleFilters>({
     category: 'Any',
     difficulty: 'any',
   });
-  const [currentRiddle, setCurrentRiddle] = useState<RiddleItem | null>(null);
+  const [currentRiddle, setCurrentRiddle] = useState<RiddleItem>(() =>
+    readInitialRiddle({ category: 'Any', difficulty: 'any' })
+  );
   const [reviewEntry, setReviewEntry] = useState<HistoryEntry | null>(null);
-  const [queue, setQueue] = useState<RiddleItem[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isPrefetching, setIsPrefetching] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [isGeneratingLive, setIsGeneratingLive] = useState(false);
   const [hintOpen, setHintOpen] = useState(false);
   const [hintUsed, setHintUsed] = useState(false);
   const [votesMap, setVotesMap] = useState<Record<string, VoteRecord>>(() => getVotesMap());
@@ -63,18 +79,16 @@ export const App: React.FC = () => {
   const [showSummary, setShowSummary] = useState(false);
   const [fallbackNotice, setFallbackNotice] = useState<FallbackNotice | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [deckStats, setDeckStats] = useState(() => getCuratedDeckStats());
 
   const epochRef = useRef(0);
-  const inFlightRef = useRef(false);
-  const didBootstrapRef = useRef(false);
-  const lastApiCallRef = useRef(0);
+  const liveAbortRef = useRef<AbortController | null>(null);
+  const preLiveRiddleRef = useRef<RiddleItem | null>(null);
+  const didHydrateDailyRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
-  const prefetchTimerRef = useRef<number | null>(null);
-  const queueRef = useRef<RiddleItem[]>([]);
-  const currentRef = useRef<RiddleItem | null>(null);
+  const currentRef = useRef<RiddleItem>(currentRiddle);
   const filtersRef = useRef<RiddleFilters>(filters);
 
-  queueRef.current = queue;
   currentRef.current = currentRiddle;
   filtersRef.current = filters;
 
@@ -100,8 +114,17 @@ export const App: React.FC = () => {
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-      if (prefetchTimerRef.current !== null) window.clearTimeout(prefetchTimerRef.current);
+      if (liveAbortRef.current) liveAbortRef.current.abort();
     };
+  }, []);
+
+  // Quietly load /daily-riddles.json in the background without blocking frame 0 (0ms boot!)
+  useEffect(() => {
+    if (didHydrateDailyRef.current) return;
+    didHydrateDailyRef.current = true;
+    void loadDailyRiddlesDeck().then(() => {
+      setDeckStats(getCuratedDeckStats());
+    });
   }, []);
 
   const showToast = useCallback((message: string) => {
@@ -115,207 +138,113 @@ export const App: React.FC = () => {
     }, 2400);
   }, []);
 
-  const persistQueueSnapshot = useCallback(
-    (nextCurrent: RiddleItem | null, nextQueue: RiddleItem[], activeFilters: RiddleFilters) => {
-      saveSessionQueueCache({
-        filterKey: buildFilterKey(activeFilters),
-        current: nextCurrent,
-        queue: nextQueue,
-      });
-    },
-    []
-  );
+  const persistSnapshot = useCallback((nextCurrent: RiddleItem, activeFilters: RiddleFilters) => {
+    saveSessionQueueCache({
+      filterKey: buildFilterKey(activeFilters),
+      current: nextCurrent,
+      queue: [],
+    });
+  }, []);
 
-  const schedulePrefetch = useCallback(
-    (targetFilters: RiddleFilters, epoch: number) => {
-      if (prefetchTimerRef.current !== null) {
-        window.clearTimeout(prefetchTimerRef.current);
-        prefetchTimerRef.current = null;
+  const dealInstantRiddle = useCallback(
+    (targetFilters: RiddleFilters, opts?: { excludeCurrent?: boolean }) => {
+      if (liveAbortRef.current) {
+        liveAbortRef.current.abort();
+        liveAbortRef.current = null;
       }
+      epochRef.current += 1;
+      setIsLoading(false);
+      setIsGeneratingLive(false);
+      setReviewEntry(null);
+      setShowSummary(false);
+      setHintOpen(false);
+      setHintUsed(false);
+      setFallbackNotice(null);
 
-      if (getCooldownState()) return;
-      if (queueRef.current.length >= PREFETCH_TARGET) return;
-      if (inFlightRef.current) return;
-
-      const elapsed = Date.now() - lastApiCallRef.current;
-      const delayMs = Math.max(650, PREFETCH_MIN_GAP_MS - elapsed);
-
-      prefetchTimerRef.current = window.setTimeout(() => {
-        prefetchTimerRef.current = null;
-        if (epoch !== epochRef.current) return;
-        if (inFlightRef.current) return;
-        if (getCooldownState()) return;
-        if (queueRef.current.length >= PREFETCH_TARGET) return;
-
-        void (async () => {
-          inFlightRef.current = true;
-          setIsPrefetching(true);
-          lastApiCallRef.current = Date.now();
-
-          const recent = [
-            ...getRecentStems(),
-            ...(currentRef.current ? [currentRef.current.riddle] : []),
-            ...queueRef.current.map((q) => q.riddle),
-          ].slice(0, 20);
-
-          const res = await requestLiveRiddle(targetFilters, recent);
-          inFlightRef.current = false;
-          setIsPrefetching(false);
-
-          if (epoch !== epochRef.current) return;
-
-          if (res.ok) {
-            saveCooldownState(null);
-            recordRecentStem(res.riddle.riddle);
-            const alreadyPresent =
-              currentRef.current?.stemKey === res.riddle.stemKey ||
-              queueRef.current.some((q) => q.stemKey === res.riddle.stemKey);
-
-            if (!alreadyPresent) {
-              const nextQueue = [...queueRef.current, res.riddle].slice(0, PREFETCH_TARGET);
-              queueRef.current = nextQueue;
-              setQueue(nextQueue);
-              persistQueueSnapshot(currentRef.current, nextQueue, targetFilters);
-            }
-
-            if (queueRef.current.length < PREFETCH_TARGET) {
-              schedulePrefetch(targetFilters, epoch);
-            }
-          } else {
-            saveCooldownState({
-              untilMs: Date.now() + res.cooldownMs,
-              reasonCode: res.notice.code,
-              message: res.notice.message,
-            });
-          }
-        })();
-      }, delayMs);
+      const recent = [
+        ...getRecentStems(),
+        ...(opts?.excludeCurrent !== false ? [currentRef.current.riddle] : []),
+      ];
+      const next = pickFallbackRiddle(targetFilters, recent);
+      recordRecentStem(next.riddle);
+      currentRef.current = next;
+      setCurrentRiddle(next);
+      persistSnapshot(next, targetFilters);
+      return next;
     },
-    [persistQueueSnapshot]
+    [persistSnapshot]
   );
 
-  const loadFreshRiddle = useCallback(
-    async (
-      targetFilters: RiddleFilters,
-      options?: { bypassCache?: boolean; forceRetry?: boolean }
-    ) => {
+  const handleGenerateLive = useCallback(
+    async (overrideFilters?: RiddleFilters) => {
+      const targetFilters = overrideFilters ?? filtersRef.current;
+      if (liveAbortRef.current) {
+        liveAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      liveAbortRef.current = controller;
       const epoch = epochRef.current + 1;
       epochRef.current = epoch;
-
-      if (prefetchTimerRef.current !== null) {
-        window.clearTimeout(prefetchTimerRef.current);
-        prefetchTimerRef.current = null;
-      }
+      preLiveRiddleRef.current = currentRef.current;
 
       setReviewEntry(null);
       setShowSummary(false);
       setHintOpen(false);
       setHintUsed(false);
+      setFallbackNotice(null);
+      saveCooldownState(null);
+      setIsGeneratingLive(true);
+      setIsLoading(true);
+      showToast('Generating a live free-AI riddle…');
 
-      if (options?.forceRetry) {
-        saveCooldownState(null);
-        setFallbackNotice(null);
-      }
+      const recent = [...getRecentStems(), currentRef.current.riddle].slice(0, 20);
+      const res = await requestLiveRiddle(targetFilters, recent, fetch, controller.signal);
 
-      // 1. Check session cache on initial boot
-      const targetKey = buildFilterKey(targetFilters);
-      if (!options?.bypassCache) {
-        const cached = getSessionQueueCache();
-        if (cached.filterKey === targetKey && cached.current) {
-          const restoredCurrent: RiddleItem = {
-            ...cached.current,
-            source: cached.current.source === 'fallback' ? 'fallback' : 'cache',
-          };
-          setCurrentRiddle(restoredCurrent);
-          setQueue(cached.queue);
-          setIsLoading(false);
-
-          const activeCooldown = getCooldownState();
-          if (activeCooldown) {
-            setFallbackNotice({
-              code: activeCooldown.reasonCode as FallbackNotice['code'],
-              message: activeCooldown.message,
-            });
-          } else {
-            setFallbackNotice(null);
-            schedulePrefetch(targetFilters, epoch);
-          }
-          return;
-        }
-      }
-
-      // 2. If in cooldown (e.g., 429 or missing API key), serve curated fallback immediately
-      const existingCooldown = getCooldownState();
-      if (existingCooldown && !options?.forceRetry) {
-        const stems = [
-          ...getRecentStems(),
-          ...(currentRef.current ? [currentRef.current.riddle] : []),
-        ];
-        const fallback = pickFallbackRiddle(targetFilters, stems);
-        recordRecentStem(fallback.riddle);
-        setCurrentRiddle(fallback);
-        setQueue([]);
-        setIsLoading(false);
-        setFallbackNotice({
-          code: existingCooldown.reasonCode as FallbackNotice['code'],
-          message: existingCooldown.message,
-        });
-        persistQueueSnapshot(fallback, [], targetFilters);
+      if (controller.signal.aborted || epoch !== epochRef.current) {
         return;
       }
 
-      // 3. Call server-side /api/riddle (strictly openrouter/free)
-      setIsLoading(true);
-      setQueue([]);
-      inFlightRef.current = true;
-      lastApiCallRef.current = Date.now();
-
-      const recent = [
-        ...getRecentStems(),
-        ...(currentRef.current ? [currentRef.current.riddle] : []),
-      ].slice(0, 20);
-
-      const res = await requestLiveRiddle(targetFilters, recent);
-      inFlightRef.current = false;
-
-      if (epoch !== epochRef.current) return;
+      liveAbortRef.current = null;
+      setIsGeneratingLive(false);
+      setIsLoading(false);
 
       if (res.ok) {
-        saveCooldownState(null);
         recordRecentStem(res.riddle.riddle);
-        setFallbackNotice(null);
+        currentRef.current = res.riddle;
         setCurrentRiddle(res.riddle);
-        setIsLoading(false);
-        persistQueueSnapshot(res.riddle, [], targetFilters);
-        schedulePrefetch(targetFilters, epoch);
+        setRiddleNumber((n) => n + 1);
+        setFallbackNotice(null);
+        persistSnapshot(res.riddle, targetFilters);
         return;
       }
 
-      // 4. Graceful fallback deck on HTTP 429 / missing key / malformed JSON / offline
-      saveCooldownState({
-        untilMs: Date.now() + res.cooldownMs,
-        reasonCode: res.notice.code,
-        message: res.notice.message,
-      });
-
+      // On 429 / slow / offline, keep play instant with a fresh curated riddle & quiet notice
       const fallback = pickFallbackRiddle(targetFilters, recent);
       recordRecentStem(fallback.riddle);
-      setFallbackNotice(res.notice);
+      currentRef.current = fallback;
       setCurrentRiddle(fallback);
-      setIsLoading(false);
-      persistQueueSnapshot(fallback, [], targetFilters);
+      setFallbackNotice(res.notice);
+      persistSnapshot(fallback, targetFilters);
     },
-    [persistQueueSnapshot, schedulePrefetch]
+    [persistSnapshot, showToast]
   );
 
-  // Initial session hydration (guarded against React StrictMode double-fire in dev)
-  useEffect(() => {
-    if (didBootstrapRef.current) return;
-    didBootstrapRef.current = true;
-    void loadDailyRiddlesDeck().finally(() => {
-      void loadFreshRiddle(filtersRef.current, { bypassCache: false });
-    });
-  }, [loadFreshRiddle]);
+  const handleCancelLive = useCallback(() => {
+    if (liveAbortRef.current) {
+      liveAbortRef.current.abort();
+      liveAbortRef.current = null;
+    }
+    epochRef.current += 1;
+    setIsGeneratingLive(false);
+    setIsLoading(false);
+    setFallbackNotice(null);
+    if (preLiveRiddleRef.current) {
+      currentRef.current = preLiveRiddleRef.current;
+      setCurrentRiddle(preLiveRiddleRef.current);
+      preLiveRiddleRef.current = null;
+    }
+    showToast('Returned to instant curated deck.');
+  }, [showToast]);
 
   const handleUpdateTheme = useCallback((next: ThemePreferences) => {
     setTheme(next);
@@ -325,15 +254,16 @@ export const App: React.FC = () => {
   const handleApplyFilters = useCallback(
     (nextFilters: RiddleFilters) => {
       setFilters(nextFilters);
+      filtersRef.current = nextFilters;
       setRiddleNumber((n) => n + 1);
       showToast(
         nextFilters.category === 'Any' && nextFilters.difficulty === 'any'
           ? 'Showing all topics & levels.'
           : `Filter: ${nextFilters.category} · ${nextFilters.difficulty}`
       );
-      void loadFreshRiddle(nextFilters, { bypassCache: true });
+      dealInstantRiddle(nextFilters, { excludeCurrent: true });
     },
-    [loadFreshRiddle, showToast]
+    [dealInstantRiddle, showToast]
   );
 
   const handleToggleHint = useCallback(() => {
@@ -346,7 +276,7 @@ export const App: React.FC = () => {
 
   const handleVote = useCallback(
     (optionId: OptionId) => {
-      if (!currentRiddle || reviewEntry) return;
+      if (reviewEntry) return;
       if (votesMap[currentRiddle.id]) return;
 
       const isCorrect = optionId === currentRiddle.correctOptionId;
@@ -371,59 +301,14 @@ export const App: React.FC = () => {
 
       const updatedStreak = recordRiddleOutcome(isCorrect, hintUsed);
       setStreak(updatedStreak);
-
-      // Keep background buffer topped up while user reads the explanation
-      schedulePrefetch(filtersRef.current, epochRef.current);
     },
-    [currentRiddle, reviewEntry, votesMap, hintUsed, schedulePrefetch]
+    [currentRiddle, reviewEntry, votesMap, hintUsed]
   );
 
   const handleNextRiddle = useCallback(() => {
-    setReviewEntry(null);
-    setShowSummary(false);
-    setHintOpen(false);
-    setHintUsed(false);
     setRiddleNumber((n) => n + 1);
-
-    // 1. Instant transition if pre-fetched riddle is queued
-    if (queueRef.current.length > 0) {
-      const [nextRiddle, ...rest] = queueRef.current;
-      queueRef.current = rest;
-      currentRef.current = nextRiddle;
-      setQueue(rest);
-      setCurrentRiddle(nextRiddle);
-      setFallbackNotice(null);
-      persistQueueSnapshot(nextRiddle, rest, filtersRef.current);
-      schedulePrefetch(filtersRef.current, epochRef.current);
-      return;
-    }
-
-    // 2. If rate-limited/missing key, deal immediately from the curated deck
-    const cooldown = getCooldownState();
-    if (cooldown) {
-      const stems = [
-        ...getRecentStems(),
-        ...(currentRef.current ? [currentRef.current.riddle] : []),
-      ];
-      const fallback = pickFallbackRiddle(filtersRef.current, stems);
-      recordRecentStem(fallback.riddle);
-      setCurrentRiddle(fallback);
-      setFallbackNotice({
-        code: cooldown.reasonCode as FallbackNotice['code'],
-        message: cooldown.message,
-      });
-      persistQueueSnapshot(fallback, [], filtersRef.current);
-      return;
-    }
-
-    // 3. Otherwise request a fresh live riddle
-    void loadFreshRiddle(filtersRef.current, { bypassCache: true });
-  }, [loadFreshRiddle, persistQueueSnapshot, schedulePrefetch]);
-
-  const handleRetryLive = useCallback(() => {
-    showToast('Retrying free AI generator…');
-    void loadFreshRiddle(filtersRef.current, { bypassCache: true, forceRetry: true });
-  }, [loadFreshRiddle, showToast]);
+    dealInstantRiddle(filtersRef.current, { excludeCurrent: true });
+  }, [dealInstantRiddle]);
 
   const handleReviewEntry = useCallback((entry: HistoryEntry) => {
     setReviewEntry(entry);
@@ -438,20 +323,16 @@ export const App: React.FC = () => {
 
   const handleResetCache = useCallback(() => {
     clearSessionCache();
-    setQueue([]);
     setSessionBatch([]);
-    setFallbackNotice(null);
     setRiddleNumber(1);
-    showToast('Session cache cleared.');
-    void loadFreshRiddle(filtersRef.current, { bypassCache: true, forceRetry: true });
-  }, [loadFreshRiddle, showToast]);
+    dealInstantRiddle(filtersRef.current, { excludeCurrent: false });
+    showToast('Fresh deck shuffle ready.');
+  }, [dealInstantRiddle, showToast]);
 
   const displayedRiddle = reviewEntry ? reviewEntry.riddle : currentRiddle;
   const displayedVote = reviewEntry
     ? reviewEntry.vote
-    : currentRiddle
-      ? votesMap[currentRiddle.id] ?? null
-      : null;
+    : votesMap[currentRiddle.id] ?? null;
 
   return (
     <div className="w-full h-[100dvh] overflow-hidden">
@@ -459,7 +340,7 @@ export const App: React.FC = () => {
         {/* Zone 1: Minimal Editorial Top Bar */}
         <TopBar
           riddleNumber={riddleNumber}
-          source={displayedRiddle?.source ?? null}
+          source={displayedRiddle.source}
           streakCount={streak.currentStreak}
           isReviewing={Boolean(reviewEntry)}
           onOpenSheet={(sheet) => setActiveSheet(sheet)}
@@ -490,15 +371,16 @@ export const App: React.FC = () => {
             <RiddlePollCard
               riddle={displayedRiddle}
               isLoading={isLoading && !reviewEntry}
+              isGeneratingLive={isGeneratingLive}
               hintOpen={hintOpen}
               vote={displayedVote}
               fallbackNotice={reviewEntry ? null : fallbackNotice}
-              queueCount={queue.length}
-              isPrefetching={isPrefetching}
+              deckTotal={deckStats.total}
               onToggleHint={handleToggleHint}
               onVote={handleVote}
               onNext={reviewEntry ? handleExitReview : handleNextRiddle}
-              onRetryLive={handleRetryLive}
+              onGenerateLive={() => void handleGenerateLive()}
+              onCancelLive={handleCancelLive}
               onOpenSummary={() => setShowSummary(true)}
               showBatchPrompt={sessionBatch.length >= 4}
               isReviewing={Boolean(reviewEntry)}
@@ -529,10 +411,11 @@ export const App: React.FC = () => {
         onClose={() => setActiveSheet(null)}
         filters={filters}
         onApplyFilters={handleApplyFilters}
+        onGenerateLive={() => void handleGenerateLive(filtersRef.current)}
         streak={streak}
         history={history}
-        queueCount={queue.length}
-        isPrefetching={isPrefetching}
+        deckTotal={deckStats.total}
+        dailyCount={deckStats.dailyCount}
         onReviewEntry={handleReviewEntry}
         onResetCache={handleResetCache}
         theme={theme}

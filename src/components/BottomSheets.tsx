@@ -15,10 +15,11 @@ interface BottomSheetsProps {
   onClose: () => void;
   filters: RiddleFilters;
   onApplyFilters: (next: RiddleFilters) => void;
+  onGenerateLive: () => void;
   streak: StreakRecord;
   history: HistoryEntry[];
-  queueCount: number;
-  isPrefetching: boolean;
+  deckTotal: number;
+  dailyCount: number;
   onReviewEntry: (entry: HistoryEntry) => void;
   onResetCache: () => void;
   theme: ThemePreferences;
@@ -38,10 +39,11 @@ export const BottomSheets: React.FC<BottomSheetsProps> = ({
   onClose,
   filters,
   onApplyFilters,
+  onGenerateLive,
   streak,
   history,
-  queueCount,
-  isPrefetching,
+  deckTotal,
+  dailyCount,
   onReviewEntry,
   onResetCache,
   theme,
@@ -76,7 +78,7 @@ export const BottomSheets: React.FC<BottomSheetsProps> = ({
       : activeSheet === 'streak'
         ? 'Riddle Record & Streak'
         : activeSheet === 'history'
-          ? 'Session History & Queue'
+          ? 'Session History & Deck'
           : 'How to Play & Display';
 
   const totalAttempts = streak.totalSolved + streak.totalMissed;
@@ -191,11 +193,28 @@ export const BottomSheets: React.FC<BottomSheetsProps> = ({
                 color: 'var(--canvas)',
               }}
             >
-              Apply Filters & Deal Fresh Riddle
+              Apply Filters & Deal Instant Riddle
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onApplyFilters({ category: draftCategory, difficulty: draftDifficulty });
+                onClose();
+                onGenerateLive();
+              }}
+              className="w-full min-h-[44px] px-4 py-2 rounded-lg font-medium text-xs font-tabular transition-colors active:scale-[0.99]"
+              style={{
+                backgroundColor: 'var(--surface-subtle)',
+                border: 'var(--border-width) solid var(--border)',
+                color: 'var(--ink)',
+              }}
+            >
+              Or Generate 1 Live AI Riddle (Optional)
             </button>
 
             <p className="text-[11px] text-[var(--muted)] text-center leading-snug">
-              Recent riddle stems are sent with each prompt to prevent repeats on the free tier.
+              Deals instantaneously from {deckTotal} unique riddles with zero repeats until exhausted.
             </p>
           </div>
         )}
@@ -274,14 +293,10 @@ export const BottomSheets: React.FC<BottomSheetsProps> = ({
             >
               <div>
                 <span className="font-tabular uppercase tracking-wider text-[10px] font-semibold text-[var(--muted)] block">
-                  Background Pre-Fetch Queue
+                  Instant Verified Deck
                 </span>
                 <span>
-                  {queueCount > 0
-                    ? `${queueCount} riddle${queueCount === 1 ? '' : 's'} ready for instant Next`
-                    : isPrefetching
-                      ? 'Fetching next riddle quietly…'
-                      : 'Queue empty (rate-limit friendly)'}
+                  {deckTotal} unique riddles ready ({dailyCount} daily + 60 curated)
                 </span>
               </div>
               <button
@@ -327,7 +342,11 @@ export const BottomSheets: React.FC<BottomSheetsProps> = ({
                         <div className="text-xs font-medium truncate">{firstLine}</div>
                         <div className="text-[10px] font-tabular text-[var(--muted)] mt-0.5 uppercase">
                           {entry.riddle.category} · {entry.riddle.difficulty} ·{' '}
-                          {entry.riddle.source === 'fallback' ? 'Curated' : 'AI'}
+                          {entry.riddle.source === 'daily'
+                            ? 'Daily'
+                            : entry.riddle.source === 'fallback'
+                              ? 'Curated'
+                              : 'AI'}
                         </div>
                       </div>
                       <span
@@ -372,11 +391,12 @@ export const BottomSheets: React.FC<BottomSheetsProps> = ({
                 your vote, view the simulated solo poll bars, and reveal the explanation.
               </p>
               <p>
-                <strong>3. Strictly Free AI:</strong> Live riddles rotate across healthy free
-                models (<code>z-ai/glm-5.3:free</code>, <code>google/gemma-4-31b-it:free</code>,{' '}
-                <code>nvidia/nemotron-3.5-lightning:free</code>, <code>openrouter/free</code>) and
-                are verified by <code>prime-intellect/intellect-4:free</code> — zero paid
-                fallbacks, plus a daily deck and 16 bundled riddles.
+                <strong>3. Instant + Optional Free AI:</strong> Normal play deals instantly from
+                60 curated riddles plus a daily auto-generated deck. Tap <strong>Live AI</strong>{' '}
+                anytime to generate & verify a fresh riddle via free OpenRouter models (
+                <code>z-ai/glm-5.3:free</code>, <code>google/gemma-4-26b-a4b-it:free</code>,{' '}
+                <code>google/gemma-4-31b-it:free</code>, <code>recursive/flint-v1.1:free</code>,{' '}
+                <code>openrouter/free</code>) — zero paid fallbacks.
               </p>
             </div>
 

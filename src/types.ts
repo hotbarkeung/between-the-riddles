@@ -30,7 +30,7 @@ export interface RawRiddle {
   explanation: string;
 }
 
-export type RiddleSource = 'live' | 'cache' | 'fallback';
+export type RiddleSource = 'live' | 'daily' | 'cache' | 'fallback';
 
 export interface RiddleItem extends RawRiddle {
   id: string;
