@@ -1,14 +1,40 @@
 {
-  "date": "2026-12-20",
-  "issueNumber": 1,
-  "model": "z-ai/glm-5.3:free",
+  "date": "2026-12-23",
+  "issueNumber": 2,
+  "model": "particle-ai/particle-1:free",
   "modelsUsed": [
-    "z-ai/glm-5.3:free"
+    "particle-ai/particle-1:free"
   ],
   "verifierModels": [
     "nvidia/nemotron-3.5-lightning:free"
   ],
   "riddles": [
+    {
+      "riddle": "A past-tense verb, read from right to left,\nbecomes a fiend.",
+      "category": "Wordplay",
+      "difficulty": "medium",
+      "hint": "Reverse the spelling, not the meaning.",
+      "options": [
+        {
+          "id": "A",
+          "text": "The word \"lived\""
+        },
+        {
+          "id": "B",
+          "text": "The word \"spoke\""
+        },
+        {
+          "id": "C",
+          "text": "The word \"began\""
+        },
+        {
+          "id": "D",
+          "text": "The word \"deter\""
+        }
+      ],
+      "correctOptionId": "A",
+      "explanation": "“Lived” is a past-tense verb, and reversing its letters gives “devil,” a fiend. The other options reverse to nonwords and do not fit both clues."
+    },
     {
       "riddle": "Slide me out for folded shirts.\nSpell me from the back and I turn into\nwhat a good deed is owed.",
       "category": "Wordplay",
