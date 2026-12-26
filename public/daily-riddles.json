@@ -1,14 +1,40 @@
 {
-  "date": "2026-12-23",
-  "issueNumber": 2,
+  "date": "2026-12-26",
+  "issueNumber": 3,
   "model": "particle-ai/particle-1:free",
   "modelsUsed": [
     "particle-ai/particle-1:free"
   ],
   "verifierModels": [
-    "nvidia/nemotron-3.5-lightning:free"
+    "prime-intellect/intellect-4:free"
   ],
   "riddles": [
+    {
+      "riddle": "A word meaning “to exist” becomes a word meaning “very bad” when read backward.\nWhich word fits both clues?",
+      "category": "Wordplay",
+      "difficulty": "easy",
+      "hint": "Read the four letters from right to left.",
+      "options": [
+        {
+          "id": "A",
+          "text": "The word “live”"
+        },
+        {
+          "id": "B",
+          "text": "The word “evil”"
+        },
+        {
+          "id": "C",
+          "text": "The word “love”"
+        },
+        {
+          "id": "D",
+          "text": "The word “veil”"
+        }
+      ],
+      "correctOptionId": "A",
+      "explanation": "“Live” means “to exist,” and reversing its letters gives “evil,” meaning “very bad.” None of the other options both means “to exist” and reverses to a word meaning “very bad.”"
+    },
     {
       "riddle": "A past-tense verb, read from right to left,\nbecomes a fiend.",
       "category": "Wordplay",
